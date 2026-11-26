@@ -38,8 +38,9 @@ pub struct Cli {
     pub scan: bool,
 
     /// Accept the current content of these files: store their hashes in the
-    /// database (and forget the ones that don't exist). A running snitch
-    /// --watch-ebpf uses them after a restart.
+    /// database (and forget the ones that don't exist). For a directory:
+    /// every file below it, new ones too (e.g. after a software update). A
+    /// running snitch --watch-ebpf uses them after a restart.
     #[clap(long, value_name = "PATH", num_args = 1..)]
     pub accept: Vec<String>,
 

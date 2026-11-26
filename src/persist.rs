@@ -127,9 +127,16 @@ pub async fn validate_hashes(
 /// don't exist.
 pub async fn accept_files(config: &Config, paths: &[String]) -> eyre::Result<()> {
     let db = open_database(&config.database_path())?;
+    let mut verity = None;
     for path in paths {
         if !Path::new(path).is_absolute() {
             eyre::bail!("{path}: needs an absolute path");
+        }
+        if Path::new(path).is_dir() {
+            let verity =
+                verity.get_or_insert_with(|| hashing::detect_verity(&config.directories()));
+            accept_directory(&db, config, verity, Path::new(path)).await?;
+            continue;
         }
         match hashing::hash_file(Path::new(path)).await {
             Ok(hash) => {
@@ -138,13 +145,78 @@ pub async fn accept_files(config: &Config, paths: &[String]) -> eyre::Result<()>
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 db.remove(path.as_str())?;
-                info!("{path}: doesn't exist, removed from the database");
+                let gone = forget_below(&db, Path::new(path))?;
+                match gone {
+                    0 => info!("{path}: doesn't exist, removed from the database"),
+                    n => info!(
+                        "{path}: doesn't exist, removed from the database with {n} files below it"
+                    ),
+                }
             }
             Err(err) => warn!("{path}: {err}, not accepted"),
         }
     }
     db.flush()?;
     Ok(())
+}
+
+/// Accept every file below `dir` (new ones too) and forget the ones that are
+/// gone: after a software update, for example. Files on dm-verity and
+/// snitch's own database are left out, as with --init.
+async fn accept_directory(
+    db: &Db,
+    config: &Config,
+    verity: &crate::verity::Verity,
+    dir: &Path,
+) -> eyre::Result<()> {
+    let database_path = config.database_path();
+    let walker = walkdir::WalkDir::new(dir).into_iter().filter_entry(|e| {
+        !e.path().starts_with(&database_path) && !e.metadata().is_ok_and(|md| verity.verified(&md))
+    });
+    let mut accepted = 0;
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                warn!("{err}");
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(path) = entry.path().to_str() else {
+            continue;
+        };
+        match hashing::hash_file(entry.path()).await {
+            Ok(hash) => {
+                db.insert(path, hash.as_str())?;
+                accepted += 1;
+            }
+            Err(err) => warn!("{path}: {err}, not accepted"),
+        }
+    }
+    let gone = forget_below(db, dir)?;
+    info!(
+        "{}: {accepted} files accepted, {gone} that are gone removed from the database",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Remove the database entries below `dir` whose files don't exist.
+fn forget_below(db: &Db, dir: &Path) -> eyre::Result<usize> {
+    let prefix = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+    let gone: Vec<sled::IVec> = db
+        .scan_prefix(prefix.as_bytes())
+        .keys()
+        .filter_map(|key| key.ok())
+        .filter(|key| from_utf8(key).is_ok_and(|path| !Path::new(path).exists()))
+        .collect();
+    for key in &gone {
+        db.remove(key)?;
+    }
+    Ok(gone.len())
 }
 
 async fn validate_hash(fp: &Path, former_hash: &str) -> Result<(), HashMismatch> {

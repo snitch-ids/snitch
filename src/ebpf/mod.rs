@@ -54,7 +54,7 @@ use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::dispatcher::{MessageBackend, SnitchDispatcher};
+use crate::dispatcher::{MessageBackend, SnitchDispatcher, NOT_WATCHING};
 use crate::hashing::{hash_file, hash_file_sync};
 use crate::heartbeat::{self, Mode, SharedHealth};
 use crate::persist::open_database;
@@ -139,6 +139,8 @@ enum Later {
     Resync(PathBuf),
     /// The startup check found the file missing.
     Missing(PathBuf),
+    /// The startup check is done.
+    CheckDone,
     /// Report code from outside the database and dm-verity.
     Code(Event),
     /// Report what is mounted over `path` (watched inode `key`) now.
@@ -155,9 +157,6 @@ enum Later {
         who: String,
     },
 }
-
-/// Who changed a file that the startup check found changed.
-const NOT_WATCHING: &str = "while snitch wasn't watching";
 
 /// Hash every file from the database in a blocking thread; send the ones
 /// that differ (hashed again and reported by the monitor) or are gone.
@@ -185,6 +184,7 @@ fn check_baseline(baseline: Vec<(PathBuf, String)>, later: mpsc::UnboundedSender
             "startup check: {total} files hashed in {:.1} s, {changed} changed, {missing} missing",
             start.elapsed().as_secs_f64()
         );
+        let _ = later.send(Later::CheckDone);
     });
 }
 
@@ -589,6 +589,8 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
     } else {
         Mode::Unprotected
     };
+    // What the check finds goes out in one batch, when it's done.
+    dispatcher.hold(NOT_WATCHING);
     check_baseline(
         baseline
             .iter()
@@ -782,7 +784,6 @@ fn c_str(bytes: &[u8]) -> String {
 
 impl Monitor<'_> {
     async fn send(&self, title: &str, body: String) {
-        info!("{title}: {body}");
         let message = MessageBackend::new_now(title.to_string(), body);
         if let Err(err) = self.dispatcher.dispatch(message).await {
             error!("failed to dispatch message: {err:?}");
@@ -970,6 +971,7 @@ impl Monitor<'_> {
                     .await
                 }
             }
+            Later::CheckDone => self.dispatcher.release(NOT_WATCHING),
             Later::Code(ev) => self.code(&ev).await,
             Later::Mount {
                 path,
