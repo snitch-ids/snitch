@@ -258,7 +258,6 @@ pub async fn watch_files(config: &Config, dispatcher: &SnitchDispatcher) {
     notify_ready();
 
     let send = |title: &str, body: String| {
-        info!("{title}: {body}");
         dispatcher.dispatch(MessageBackend::new_now(title.to_string(), body))
     };
     for body in verity.corrupted_since_boot() {

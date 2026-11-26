@@ -133,6 +133,8 @@ fn configuration(r: &mut Report, path: &Path) -> Option<Config> {
         .map(|o| format!(" (sha256 {})", &o.sha256[..12]))
         .unwrap_or_default();
     r.item(Level::Ok, format!("{}{digest}", path.display()), None);
+    #[cfg(unix)]
+    readable_secrets(r, path, &config);
     if config.directories.is_empty() {
         r.item(
             Level::Warn,
@@ -183,6 +185,28 @@ fn configuration(r: &mut Report, path: &Path) -> Option<Config> {
         );
     }
     Some(config)
+}
+
+/// The backend token and the senders' passwords: with them, anyone can send
+/// messages and heartbeats in this host's name.
+#[cfg(unix)]
+fn readable_secrets(r: &mut Report, path: &Path, config: &Config) {
+    use std::os::unix::fs::PermissionsExt;
+    let secrets = !config.token.is_empty() || config.sender != Sender::default();
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    if secrets && md.permissions().mode() & 0o044 != 0 {
+        r.item(
+            Level::Warn,
+            format!(
+                "{} is readable by other users, and has the backend token or a sender's \
+                 password in it",
+                path.display()
+            ),
+            Some(format!("chmod 600 {}", path.display())),
+        );
+    }
 }
 
 /// dm-verity file systems below the watched directories.
