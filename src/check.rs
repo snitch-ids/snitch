@@ -151,6 +151,14 @@ fn configuration(r: &mut Report, path: &Path) -> Option<Config> {
             );
         }
     }
+    #[cfg(feature = "ebpf")]
+    for overlay in crate::ebpf::split_overlays(&config.directories()) {
+        r.item(
+            Level::Warn,
+            overlay,
+            Some(crate::ebpf::SPLIT_OVERLAY_FIX.into()),
+        );
+    }
     // Left over from an older --demo-config: chatterbox fails to send.
     let example = Sender::example();
     let senders = [

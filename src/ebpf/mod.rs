@@ -31,7 +31,7 @@
 
 mod selftest;
 
-use std::collections::{HashMap as StdHashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap as StdHashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -188,8 +188,110 @@ fn check_baseline(baseline: Vec<(PathBuf, String)>, later: mpsc::UnboundedSender
     });
 }
 
+/// Inode keys as the BPF programs see them: the device of the inode's
+/// super block (what `/proc/self/mountinfo` shows) and the inode number.
+/// `st_dev` is usually that device, but not for files on overlayfs without
+/// `xino` (a pseudo device per layer) or on btrfs subvolumes (one per
+/// subvolume). Those devices aren't in the mount table; for them the key
+/// takes the device of the mount the path is on.
+pub(crate) struct Keys {
+    mounts: Vec<crate::verity::Mount>,
+    devs: HashSet<u64>,
+    /// Overlay mounts with such files: without `xino`, files from different
+    /// layers can have the same inode number, so their keys are the same.
+    split: BTreeSet<PathBuf>,
+}
+
+impl Keys {
+    pub(crate) fn new() -> Self {
+        let mounts = crate::verity::mount_table().unwrap_or_default();
+        let devs = mounts.iter().map(mount_dev).collect();
+        Keys {
+            mounts,
+            devs,
+            split: BTreeSet::new(),
+        }
+    }
+
+    fn key(&mut self, path: &Path, md: &std::fs::Metadata) -> InodeKey {
+        self.key_of(path, inode_key(md))
+    }
+
+    /// The BPF programs' key for `path`, whose `stat` gave `key`.
+    fn key_of(&mut self, path: &Path, key: InodeKey) -> InodeKey {
+        if self.devs.contains(&key.dev) {
+            return key;
+        }
+        // The deepest mount point above the path; of several mounts there,
+        // the last one.
+        let Some(m) = self
+            .mounts
+            .iter()
+            .filter(|m| path.starts_with(&m.mount_point))
+            .max_by_key(|m| m.mount_point.components().count())
+        else {
+            return key;
+        };
+        if m.fs_type == "overlay" {
+            self.split.insert(m.mount_point.clone());
+        }
+        InodeKey {
+            dev: mount_dev(m),
+            ino: key.ino,
+        }
+    }
+}
+
+fn mount_dev(m: &crate::verity::Mount) -> u64 {
+    u64::from(m.major) << 20 | u64::from(m.minor)
+}
+
+fn split_overlay(mount: &Path) -> String {
+    format!(
+        "{}: overlayfs without xino: files from its layers can have the same inode \
+         number, so snitch can miss changes there or report them for another file",
+        mount.display()
+    )
+}
+
+pub(crate) const SPLIT_OVERLAY_FIX: &str = "mount it with xino=on";
+
+/// Overlay mounts in or above `dirs` that don't have unique inode numbers
+/// (see [`Keys`]), from a look at up to 1000 entries of each.
+pub(crate) fn split_overlays(dirs: &[&Path]) -> Vec<String> {
+    let mut keys = Keys::new();
+    let overlays: Vec<PathBuf> = keys
+        .mounts
+        .iter()
+        .filter(|m| m.fs_type == "overlay")
+        .map(|m| m.mount_point.clone())
+        .collect();
+    for overlay in &overlays {
+        for dir in dirs {
+            let start = match (overlay.starts_with(dir), dir.starts_with(overlay)) {
+                (true, _) => overlay.as_path(),
+                (_, true) => dir,
+                _ => continue,
+            };
+            for entry in WalkDir::new(start).into_iter().flatten().take(1000) {
+                if entry.file_type().is_file() {
+                    if let Ok(md) = entry.metadata() {
+                        keys.key(entry.path(), &md);
+                    }
+                }
+                if keys.split.contains(overlay) {
+                    break;
+                }
+            }
+        }
+    }
+    keys.split.iter().map(|m| split_overlay(m)).collect()
+}
+
 struct Monitor<'a> {
     dispatcher: &'a SnitchDispatcher,
+    /// Keys for paths (mount table as of the start or the last mount event).
+    keys: Keys,
     map: HashMap<MapData, InodeKey, u32>,
     by_key: StdHashMap<InodeKey, Watch>,
     by_path: StdHashMap<PathBuf, InodeKey>,
@@ -344,11 +446,12 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
     let mut verified = HashSet::new();
     let mut by_key = StdHashMap::new();
     let mut by_path = StdHashMap::new();
+    let mut keys = Keys::new();
     let (mut n_files, mut n_verified, mut n_dirs) = (0, 0, 0);
     for path in baseline.keys() {
         match std::fs::symlink_metadata(path) {
             Ok(md) if md.file_type().is_file() => {
-                let key = inode_key(&md);
+                let key = keys.key(path, &md);
                 let on_verity = verity.verified(&md);
                 if on_verity {
                     verified.insert(path.clone());
@@ -388,7 +491,7 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
                 (false, true) => WATCH_FILE,
                 (false, false) => continue,
             };
-            let key = inode_key(&md);
+            let key = keys.key(entry.path(), &md);
             if by_key.contains_key(&key) {
                 continue;
             }
@@ -409,12 +512,16 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
     for dir in config.directories() {
         for parent in dir.ancestors().skip(1) {
             if let Ok(md) = std::fs::metadata(parent) {
-                by_key.entry(inode_key(&md)).or_insert(Watch {
+                by_key.entry(keys.key(parent, &md)).or_insert(Watch {
                     path: parent.to_owned(),
                     kind: WATCH_MOUNT,
                 });
             }
         }
+    }
+
+    for mount in &keys.split {
+        warn!("{}. Fix: {SPLIT_OVERLAY_FIX}.", split_overlay(mount));
     }
 
     let pinned = Path::new(PIN_DIR).join("map_CONTROL").exists();
@@ -492,6 +599,7 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
     );
     let mut monitor = Monitor {
         dispatcher,
+        keys,
         map,
         by_key,
         by_path,
@@ -947,7 +1055,8 @@ impl Monitor<'_> {
 
     /// Something was mounted over the watched `path`.
     async fn mount(&mut self, path: &Path, key: InodeKey, source: &str, who: &str) {
-        let covered = std::fs::metadata(path).is_ok_and(|md| inode_key(&md) != key);
+        self.keys = Keys::new();
+        let covered = std::fs::metadata(path).is_ok_and(|md| self.keys.key(path, &md) != key);
         let source = match source {
             "" => "something".to_string(),
             s => format!("something (source \"{s}\")"),
@@ -992,7 +1101,8 @@ impl Monitor<'_> {
         .await;
         // So that a mount over what is there now is reported.
         if let Some(md) = now.filter(|md| md.is_dir()) {
-            let new = inode_key(&md);
+            self.keys = Keys::new();
+            let new = self.keys.key(path, &md);
             if !self.by_key.contains_key(&new) && self.map.insert(new, WATCH_MOUNT, 0).is_ok() {
                 self.by_key.insert(
                     new,
@@ -1038,7 +1148,7 @@ impl Monitor<'_> {
     /// Point the watch for `path` at the inode the path has now (or drop it).
     fn resync(&mut self, path: &Path) {
         let new_key = match std::fs::symlink_metadata(path) {
-            Ok(md) if md.file_type().is_file() => Some(inode_key(&md)),
+            Ok(md) if md.file_type().is_file() => Some(self.keys.key(path, &md)),
             _ => None,
         };
         let old_key = self.by_path.get(path).copied();
@@ -1069,5 +1179,80 @@ impl Monitor<'_> {
             self.by_path.insert(path.to_owned(), new);
         }
         debug!("{}: now inode {new_key:?}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verity::Mount;
+
+    fn mount(major: u32, minor: u32, at: &str, fs_type: &str) -> Mount {
+        Mount {
+            major,
+            minor,
+            mount_point: PathBuf::from(at),
+            fs_type: fs_type.into(),
+            source: String::new(),
+        }
+    }
+
+    fn key(major: u64, minor: u64, ino: u64) -> InodeKey {
+        InodeKey {
+            dev: major << 20 | minor,
+            ino,
+        }
+    }
+
+    #[test]
+    fn keys_on_overlay_without_xino() {
+        // dm-verity root, a data partition, /etc an overlay with its upper
+        // layer on it (overlayfs-etc), a file bind-mounted over /etc.
+        let mounts = vec![
+            mount(253, 0, "/", "ext4"),
+            mount(253, 16, "/data", "ext4"),
+            mount(0, 24, "/etc", "overlay"),
+            mount(0, 30, "/etc/machine-id", "tmpfs"),
+        ];
+        let devs = mounts.iter().map(mount_dev).collect();
+        let mut keys = Keys {
+            mounts,
+            devs,
+            split: BTreeSet::new(),
+        };
+        // Directories on the overlay: its device.
+        assert_eq!(keys.key_of(Path::new("/etc"), key(0, 24, 2)), key(0, 24, 2));
+        assert!(keys.split.is_empty());
+        // Files from the lower (0:26) and upper (0:25) layers: pseudo devices.
+        assert_eq!(
+            keys.key_of(Path::new("/etc/hostname"), key(0, 26, 60)),
+            key(0, 24, 60)
+        );
+        assert_eq!(
+            keys.key_of(Path::new("/etc/new"), key(0, 25, 54)),
+            key(0, 24, 54)
+        );
+        assert_eq!(
+            keys.split.iter().collect::<Vec<_>>(),
+            vec![Path::new("/etc")]
+        );
+        // The bind mount, and files elsewhere: as stat says.
+        assert_eq!(
+            keys.key_of(Path::new("/etc/machine-id"), key(0, 30, 3)),
+            key(0, 30, 3)
+        );
+        assert_eq!(
+            keys.key_of(Path::new("/data/x"), key(253, 16, 12)),
+            key(253, 16, 12)
+        );
+        assert_eq!(
+            keys.key_of(Path::new("/usr/bin/x"), key(253, 0, 99)),
+            key(253, 0, 99)
+        );
+        // /etcetera isn't below /etc.
+        assert_eq!(
+            keys.key_of(Path::new("/etcetera/x"), key(0, 26, 5)),
+            key(253, 0, 5)
+        );
     }
 }
