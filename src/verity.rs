@@ -7,6 +7,9 @@
 //! Files are matched by their device (`st_dev`): whatever is mounted over a
 //! verified path is hashed and watched as usual. Without dm-verity nothing
 //! changes: snitch hashes and watches everything (standalone).
+//!
+//! While snitch watches, it reports the errors dm-verity logs for these file
+//! systems (a block that doesn't match: the disk was modified or is failing).
 
 use std::collections::HashSet;
 use std::fs::Metadata;
@@ -27,6 +30,36 @@ pub struct VerityMount {
     pub signed: bool,
     /// The kernel found a block that doesn't match the hash tree.
     pub corrupted: bool,
+    /// The data device as dm-verity names it in the kernel log (`major:minor`)
+    #[serde(skip)]
+    pub data_dev: String,
+}
+
+/// Title of the messages about dm-verity errors.
+pub const ERROR_TITLE: &str = "dm-verity error";
+
+/// Errors that the kernel logged for a verified file system.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Corruption {
+    pub mount: String,
+    /// What dm-verity logged, e.g. "data block 1292 is corrupted"
+    pub message: String,
+    /// Errors on the same file system since the last report that weren't
+    /// reported (at most one report a minute per file system)
+    pub more: u64,
+}
+
+impl Corruption {
+    pub fn body(&self) -> String {
+        let mut body = format!(
+            "{}: {} (kernel log). Reads of it fail: the disk was modified or is failing.",
+            self.mount, self.message
+        );
+        if self.more > 0 {
+            body += &format!("\n{} more dm-verity errors there before.", self.more);
+        }
+        body
+    }
 }
 
 /// The dm-verity file systems that overlap the watched directories.
@@ -114,6 +147,35 @@ impl Verity {
         roots
     }
 
+    /// Messages for the file systems where dm-verity found bad blocks before
+    /// snitch started.
+    pub fn corrupted_since_boot(&self) -> Vec<String> {
+        self.mounts
+            .iter()
+            .filter(|m| m.corrupted)
+            .map(|m| {
+                format!(
+                    "{}: dm-verity found blocks that don't match since boot. Reads of them \
+                     fail: the disk was modified or is failing (journalctl -k | grep verity).",
+                    m.mount
+                )
+            })
+            .collect()
+    }
+
+    /// Report the errors dm-verity logs for the verified file systems from
+    /// now on (`/dev/kmsg`). None without dm-verity, or if the kernel log
+    /// can't be read.
+    pub fn watch_errors(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Corruption>> {
+        if self.mounts.is_empty() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        return linux::watch_errors(&self.mounts);
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     /// One line per verified file system, for logs.
     pub fn describe(&self) -> Vec<String> {
         self.mounts
@@ -145,6 +207,7 @@ pub fn short(hash: &str) -> &str {
 /// <data blocks> <hash start> <algorithm> <root hash> <salt> [<n> <options>...]`
 #[derive(Debug, PartialEq)]
 struct Table {
+    data_dev: String,
     root_hash: String,
     signed: bool,
     /// `ignore_corruption`: bad blocks are only logged, and read anyway.
@@ -159,18 +222,30 @@ fn parse_table(params: &str) -> Option<Table> {
     }
     let options = words.get(10..).unwrap_or_default();
     Some(Table {
+        data_dev: words[1].to_owned(),
         root_hash: root_hash.to_ascii_lowercase(),
         signed: options.contains(&"root_hash_sig_key_desc"),
         ignores_corruption: options.contains(&"ignore_corruption"),
     })
 }
 
-/// A line of `/proc/self/mountinfo`: device and mount point.
+/// A line of `/proc/self/mountinfo`.
 #[derive(Debug, PartialEq)]
-struct Mount {
-    major: u32,
-    minor: u32,
-    mount_point: PathBuf,
+pub(crate) struct Mount {
+    pub major: u32,
+    pub minor: u32,
+    pub mount_point: PathBuf,
+    pub fs_type: String,
+    /// What was mounted (a device, a directory for some file systems, or
+    /// just the file system's name)
+    pub source: String,
+}
+
+/// The mounts this process sees, in mount order.
+pub(crate) fn mount_table() -> std::io::Result<Vec<Mount>> {
+    Ok(parse_mountinfo(&std::fs::read_to_string(
+        "/proc/self/mountinfo",
+    )?))
 }
 
 fn parse_mountinfo(text: &str) -> Vec<Mount> {
@@ -179,13 +254,28 @@ fn parse_mountinfo(text: &str) -> Vec<Mount> {
             let mut fields = line.split(' ');
             let (major, minor) = fields.nth(2)?.split_once(':')?;
             let mount_point = unescape(fields.nth(1)?);
+            // Optional fields up to "-", then type and source.
+            let mut rest = fields.skip_while(|f| *f != "-").skip(1);
+            let fs_type = unescape(rest.next().unwrap_or_default());
+            let source = unescape(rest.next().unwrap_or_default());
             Some(Mount {
                 major: major.parse().ok()?,
                 minor: minor.parse().ok()?,
                 mount_point: PathBuf::from(mount_point),
+                fs_type,
+                source,
             })
         })
         .collect()
+}
+
+/// A `/dev/kmsg` record (`<prio>,<seq>,<time>,<flags>;<text>`) from
+/// dm-verity: data device and what it says.
+fn parse_kmsg(record: &str) -> Option<(&str, &str)> {
+    let text = record.split_once(';')?.1.lines().next()?;
+    let rest = text.strip_prefix("device-mapper: verity: ")?;
+    let (dev, message) = rest.split_once(": ")?;
+    Some((dev, message.trim_end()))
 }
 
 /// mountinfo escapes space, tab, newline and backslash as `\ooo`.
@@ -222,8 +312,8 @@ mod linux {
 
     pub(super) fn detect(dirs: &[&Path]) -> Verity {
         let mut verity = Verity::default();
-        let mounts = match std::fs::read_to_string("/proc/self/mountinfo") {
-            Ok(text) => parse_mountinfo(&text),
+        let mounts = match mount_table() {
+            Ok(mounts) => mounts,
             Err(err) => {
                 verity.error = Some(format!("reading /proc/self/mountinfo: {err}"));
                 return verity;
@@ -298,6 +388,7 @@ mod linux {
                 root_hash: parsed[0].root_hash.clone(),
                 signed: parsed.iter().all(|t| t.signed),
                 corrupted,
+                data_dev: parsed[0].data_dev.clone(),
             });
         }
         for mount in mounts {
@@ -307,6 +398,78 @@ mod linux {
             }
         }
         verity
+    }
+
+    /// Errors dm-verity logs from now on: `device-mapper: verity: <data
+    /// device>: <what>`. At most one report a minute per file system; the
+    /// rest are counted.
+    pub(super) fn watch_errors(
+        mounts: &[VerityMount],
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<Corruption>> {
+        use std::collections::HashMap;
+        use std::io::{Read, Seek, SeekFrom};
+        use std::time::{Duration, Instant};
+
+        let mut kmsg = match File::open("/dev/kmsg") {
+            Ok(file) => file,
+            Err(err) => {
+                warn!("dm-verity errors aren't reported: /dev/kmsg: {err}");
+                return None;
+            }
+        };
+        // Only new records; the ones from before are in the status.
+        if let Err(err) = kmsg.seek(SeekFrom::End(0)) {
+            warn!("dm-verity errors aren't reported: /dev/kmsg: {err}");
+            return None;
+        }
+        let devices: HashMap<String, String> = mounts
+            .iter()
+            .map(|m| (m.data_dev.clone(), m.mount.clone()))
+            .collect();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            const REPEAT: Duration = Duration::from_secs(60);
+            let mut last: HashMap<String, (Option<Instant>, u64)> = HashMap::new();
+            // One record per read.
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let n = match kmsg.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    // Records were overwritten before we read them.
+                    Err(err) if err.raw_os_error() == Some(libc::EPIPE) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        warn!("dm-verity errors aren't reported any more: /dev/kmsg: {err}");
+                        return;
+                    }
+                };
+                let record = String::from_utf8_lossy(&buf[..n]);
+                let Some((dev, message)) = parse_kmsg(&record) else {
+                    continue;
+                };
+                let Some(mount) = devices.get(dev) else {
+                    continue;
+                };
+                let now = Instant::now();
+                let entry = last.entry(mount.clone()).or_default();
+                if entry.0.is_some_and(|t| now.duration_since(t) < REPEAT) {
+                    entry.1 += 1;
+                    continue;
+                }
+                let more = std::mem::take(&mut entry.1);
+                entry.0 = Some(now);
+                let corruption = Corruption {
+                    mount: mount.clone(),
+                    message: message.to_owned(),
+                    more,
+                };
+                if tx.send(corruption).is_err() {
+                    return;
+                }
+            }
+        });
+        Some(rx)
     }
 
     /// The device-mapper ioctl interface (`linux/dm-ioctl.h`), for
@@ -421,6 +584,12 @@ mod tests {
         assert_eq!((mounts[0].major, mounts[0].minor), (252, 0));
         assert_eq!(mounts[0].mount_point, Path::new("/"));
         assert_eq!(mounts[2].mount_point, Path::new("/mnt/with space"));
+        assert_eq!(mounts[0].fs_type, "ext4");
+        assert_eq!(mounts[0].source, "/dev/mapper/root");
+        assert_eq!(
+            (mounts[1].fs_type.as_str(), mounts[1].source.as_str()),
+            ("proc", "proc")
+        );
     }
 
     #[test]
@@ -432,6 +601,7 @@ mod tests {
         assert_eq!(
             parse_table(&plain),
             Some(Table {
+                data_dev: "8:17".into(),
                 root_hash: hash.into(),
                 signed: false,
                 ignores_corruption: false
@@ -444,6 +614,26 @@ mod tests {
         let logging = format!("1 7:0 7:1 4096 4096 2560 1 sha256 {hash} - 1 ignore_corruption");
         assert!(parse_table(&logging).unwrap().ignores_corruption);
         assert_eq!(parse_table("0 0 0 linear"), None);
+    }
+
+    #[test]
+    fn kmsg_records() {
+        assert_eq!(
+            parse_kmsg(
+                "3,1234,567890,-;device-mapper: verity: 7:1: data block 1292 is corrupted\n"
+            ),
+            Some(("7:1", "data block 1292 is corrupted"))
+        );
+        assert_eq!(
+            parse_kmsg(
+                "3,9,1,-;device-mapper: verity: 252:0: metadata block 7 is corrupted\n SUBSYSTEM=block\n"
+            ),
+            Some(("252:0", "metadata block 7 is corrupted"))
+        );
+        assert_eq!(
+            parse_kmsg("6,1,2,-;EXT4-fs (vda1): mounted filesystem\n"),
+            None
+        );
     }
 
     #[test]

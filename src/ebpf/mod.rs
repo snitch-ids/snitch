@@ -23,10 +23,15 @@
 //! reports the ones that changed or disappeared while snitch wasn't watching
 //! (powered off, stopped, or before the first boot of an image whose
 //! database was built with it).
+//!
+//! Beyond the files themselves: mounts over watched paths (and the
+//! directories above them) and unmounts of watched file systems, and, with
+//! `report_unknown_code`, programs and libraries from files that are neither
+//! in the database nor on dm-verity.
 
 mod selftest;
 
-use std::collections::{HashMap as StdHashMap, HashSet};
+use std::collections::{HashMap as StdHashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,12 +40,13 @@ use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, RingBuf};
 use aya::Ebpf;
 use eyre::{bail, ContextCompat, Result, WrapErr};
 use snitch_ebpf_common::{
-    Event, InodeKey, ABI_VERSION, CTL_ABI, CTL_DAEMON_TGID, CTL_LOCKED, EV_CHMOD, EV_CHOWN,
-    EV_CLOSE_WRITE, EV_CREATE, EV_INODE_FREED, EV_LINK, EV_OPEN_WRITE, EV_RENAME_FROM,
-    EV_RENAME_OVER, EV_TAMPER, EV_TRUNCATE, EV_UNLINK, STAT_DROPPED, STAT_READ_ERRORS,
-    TAMPER_BPF_CMD, TAMPER_EXEC, TAMPER_EXEC_MMAP, TAMPER_EXE_WRITE, TAMPER_KILL, TAMPER_MAP_FD,
-    TAMPER_MOVE_MOUNT, TAMPER_PIN_RENAME, TAMPER_PIN_UNLINK, TAMPER_PIVOT_ROOT, TAMPER_PTRACE,
-    TAMPER_SYSCTL, TAMPER_UMOUNT, WATCH_DIR, WATCH_FILE,
+    Event, InodeKey, ABI_VERSION, CTL_ABI, CTL_CODE_REPORT, CTL_DAEMON_TGID, CTL_LOCKED, EV_CHMOD,
+    EV_CHOWN, EV_CLOSE_WRITE, EV_CODE_EXEC, EV_CODE_MMAP, EV_CREATE, EV_INODE_FREED, EV_LINK,
+    EV_MOUNT, EV_OPEN_WRITE, EV_RENAME_FROM, EV_RENAME_OVER, EV_TAMPER, EV_TRUNCATE, EV_UMOUNT,
+    EV_UNLINK, STAT_DROPPED, STAT_READ_ERRORS, TAMPER_BPF_CMD, TAMPER_EXEC, TAMPER_EXEC_MMAP,
+    TAMPER_EXE_WRITE, TAMPER_KILL, TAMPER_MAP_FD, TAMPER_MOVE_MOUNT, TAMPER_PIN_RENAME,
+    TAMPER_PIN_UNLINK, TAMPER_PIVOT_ROOT, TAMPER_PTRACE, TAMPER_SYSCTL, TAMPER_UMOUNT, WATCH_DIR,
+    WATCH_FILE, WATCH_MOUNT,
 };
 use snitch_ebpf_loader::{inode_key, LoadOptions, DAEMON_MAPS, PIN_DIR};
 use tokio::io::unix::AsyncFd;
@@ -64,6 +70,13 @@ const STATS_INTERVAL: Duration = Duration::from_secs(30);
 const TAMPER_REPEAT: Duration = Duration::from_secs(60);
 /// Names of the map fds in systemd's fd store: prefix + map name.
 const FDNAME_PREFIX: &str = "snitch-map-";
+/// Look for the file of an unknown-code event in the process's mappings
+/// this much later (exec and mmap are still under way when it arrives).
+const CODE_LOOKUP: Duration = Duration::from_millis(300);
+/// At most this many unknown-code messages per `CODE_WINDOW`; the rest are
+/// logged and summed up.
+const CODE_MESSAGES: usize = 10;
+const CODE_WINDOW: Duration = Duration::from_secs(600);
 
 /// Why `--watch` can't use BPF LSM programs here, or None if it can.
 pub fn unavailable() -> Option<String> {
@@ -126,6 +139,21 @@ enum Later {
     Resync(PathBuf),
     /// The startup check found the file missing.
     Missing(PathBuf),
+    /// Report code from outside the database and dm-verity.
+    Code(Event),
+    /// Report what is mounted over `path` (watched inode `key`) now.
+    Mount {
+        path: PathBuf,
+        key: InodeKey,
+        source: String,
+        who: String,
+    },
+    /// Report the unmount if `path` isn't the watched inode `key` any more.
+    Umount {
+        path: PathBuf,
+        key: InodeKey,
+        who: String,
+    },
 }
 
 /// Who changed a file that the startup check found changed.
@@ -177,6 +205,10 @@ struct Monitor<'a> {
     selftest: selftest::SelfTest,
     /// Reported in heartbeats.
     health: SharedHealth,
+    /// When the last unknown-code messages were sent, and how many were only
+    /// logged since.
+    code_sent: VecDeque<Instant>,
+    code_suppressed: u64,
 }
 
 /// The maps the daemon works with.
@@ -184,6 +216,7 @@ struct Maps {
     watched: MapData,
     events: MapData,
     stats: MapData,
+    control: Array<MapData, u32>,
     /// Fallback mode: keeps the programs attached.
     _bpf: Option<Ebpf>,
 }
@@ -202,17 +235,19 @@ fn load_here(n_watch: usize) -> Result<Maps> {
             .take_map(name)
             .wrap_err_with(|| format!("map {name} missing"))?
         {
-            Map::HashMap(m) | Map::RingBuf(m) | Map::PerCpuArray(m) => Ok(m),
+            Map::HashMap(m) | Map::RingBuf(m) | Map::PerCpuArray(m) | Map::Array(m) => Ok(m),
             _ => bail!("map {name} has an unexpected type"),
         }
     };
     let watched = take("WATCHED")?;
     let events = take("EVENTS")?;
     let stats = take("STATS")?;
+    let control = Array::try_from(Map::Array(take("CONTROL")?))?;
     Ok(Maps {
         watched,
         events,
         stats,
+        control,
         _bpf: Some(bpf),
     })
 }
@@ -286,6 +321,7 @@ fn claim_pinned() -> Result<Maps> {
         watched: maps.remove("WATCHED").unwrap(),
         events: maps.remove("EVENTS").unwrap(),
         stats: maps.remove("STATS").unwrap(),
+        control,
         _bpf: None,
     })
 }
@@ -345,11 +381,12 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
             }
             let Ok(md) = entry.metadata() else { continue };
             // Nothing is created, renamed or removed on a verified file
-            // system: no directory watches there.
+            // system: only mounts over its directories are reported.
             let kind = match (is_dir, verity.verified(&md)) {
                 (true, false) => WATCH_DIR,
+                (true, true) => WATCH_MOUNT,
                 (false, true) => WATCH_FILE,
-                _ => continue,
+                (false, false) => continue,
             };
             let key = inode_key(&md);
             if by_key.contains_key(&key) {
@@ -363,18 +400,32 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
                 },
             );
             match kind {
-                WATCH_DIR => n_dirs += 1,
-                _ => n_verified += 1,
+                WATCH_FILE => n_verified += 1,
+                _ => n_dirs += 1,
+            }
+        }
+    }
+    // A mount over a directory above the configured ones hides them too.
+    for dir in config.directories() {
+        for parent in dir.ancestors().skip(1) {
+            if let Ok(md) = std::fs::metadata(parent) {
+                by_key.entry(inode_key(&md)).or_insert(Watch {
+                    path: parent.to_owned(),
+                    kind: WATCH_MOUNT,
+                });
             }
         }
     }
 
     let pinned = Path::new(PIN_DIR).join("map_CONTROL").exists();
-    let maps = if pinned {
+    let mut maps = if pinned {
         claim_pinned()?
     } else {
         load_here(by_key.len())?
     };
+    // Off while the watch map is (re)filled: until then, every file is
+    // unknown.
+    maps.control.set(CTL_CODE_REPORT, 0, 0)?;
     let capacity = maps.watched.info()?.max_entries() as usize;
     let mut map: HashMap<MapData, InodeKey, u32> = HashMap::try_from(Map::HashMap(maps.watched))?;
     // After a restart the map still holds the previous run's entries.
@@ -409,6 +460,12 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
     if n_verified > 0 {
         info!("{n_verified} files on dm-verity: not hashed, trusted by the exec lock");
     }
+    let report_code = config.report_unknown_code(&verity);
+    maps.control.set(CTL_CODE_REPORT, report_code as u32, 0)?;
+    if report_code {
+        info!("reporting programs and libraries from outside the hash database and dm-verity");
+    }
+    let mut verity_errors = verity.watch_errors();
 
     let mut events = AsyncFd::new(RingBuf::try_from(Map::RingBuf(maps.events))?)?;
     let stats: PerCpuArray<MapData, u64> = PerCpuArray::try_from(Map::PerCpuArray(maps.stats))?;
@@ -445,10 +502,15 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
         later: later_tx,
         selftest,
         health: heartbeat::start(config, mode, verity.mounts.clone()),
+        code_sent: VecDeque::new(),
+        code_suppressed: 0,
     };
     monitor.health.lock().unwrap().watched = Some(n_files as u64);
     if std::env::var_os("NOTIFY_SOCKET").is_some() {
         let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    }
+    for body in verity.corrupted_since_boot() {
+        monitor.send(crate::verity::ERROR_TITLE, body).await;
     }
 
     let mut stats_tick = tokio::time::interval(STATS_INTERVAL);
@@ -476,6 +538,7 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
                 }
             }
             Some(later) = later_rx.recv() => monitor.handle_later(later).await,
+            Some(error) = recv_opt(&mut verity_errors) => monitor.verity_error(error).await,
             _ = selftest_tick.tick() => {
                 let dropped = stat_total(&stats, STAT_DROPPED)?;
                 if let Some(verdict) = monitor.selftest.start(&mut monitor.map, dropped) {
@@ -497,6 +560,7 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
                         .await;
                     dropped_reported = dropped;
                 }
+                monitor.code_summary().await;
                 let read_errors = stat_total(&stats, STAT_READ_ERRORS)?;
                 if read_errors > 0 && !read_errors_logged {
                     warn!("BPF programs failed {read_errors} kernel memory reads; some events may be missing");
@@ -563,6 +627,42 @@ fn tamper_description(what: u64, detail: u64, name: &str) -> String {
     }
 }
 
+/// Receive from an optional channel; never ready without one.
+async fn recv_opt<T>(rx: &mut Option<mpsc::UnboundedReceiver<T>>) -> Option<T> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Path of the file `key` in the mappings of process `tgid`, if it still has
+/// it mapped (the program it runs, or a library).
+fn mapped_path(tgid: u32, key: InodeKey) -> Option<String> {
+    let maps = std::fs::read_to_string(format!("/proc/{tgid}/maps")).ok()?;
+    maps.lines().find_map(|line| {
+        // address perms offset dev inode path
+        let mut fields = line.splitn(6, ' ');
+        let dev = fields.nth(3)?;
+        let ino: u64 = fields.next()?.parse().ok()?;
+        let (major, minor) = dev.split_once(':')?;
+        let major = u64::from_str_radix(major, 16).ok()?;
+        let minor = u64::from_str_radix(minor, 16).ok()?;
+        let path = fields.next()?.trim_start();
+        ((major << 20 | minor, ino) == (key.dev, key.ino) && path.starts_with('/'))
+            .then(|| path.to_owned())
+    })
+}
+
+/// Where a file on kernel device `dev` is: "tmpfs at /tmp".
+fn file_system(dev: u64) -> Option<String> {
+    let (major, minor) = ((dev >> 20) as u32, (dev & 0xf_ffff) as u32);
+    let mounts = crate::verity::mount_table().ok()?;
+    let m = mounts
+        .iter()
+        .find(|m| (m.major, m.minor) == (major, minor))?;
+    Some(format!("{} at {}", m.fs_type, m.mount_point.display()))
+}
+
 fn stat_total(stats: &PerCpuArray<MapData, u64>, idx: u32) -> Result<u64> {
     Ok(stats.get(&idx, 0)?.iter().sum())
 }
@@ -598,6 +698,10 @@ impl Monitor<'_> {
         }
         if ev.kind == EV_TAMPER {
             self.tamper(ev).await;
+            return;
+        }
+        if ev.kind == EV_CODE_EXEC || ev.kind == EV_CODE_MMAP {
+            self.after(CODE_LOOKUP, Later::Code(*ev));
             return;
         }
         let key = InodeKey {
@@ -665,6 +769,16 @@ impl Monitor<'_> {
                 self.send("Owner changed", format!("{}\n{who}", path.display()))
                     .await;
             }
+            EV_MOUNT => self.after(
+                AFTER_OPERATION,
+                Later::Mount {
+                    path,
+                    key,
+                    source: name,
+                    who,
+                },
+            ),
+            EV_UMOUNT => self.after(AFTER_OPERATION, Later::Umount { path, key, who }),
             EV_INODE_FREED => {
                 // Already out of the watch map (the programs removed it).
                 debug!("{}: inode {key:?} freed", path.display());
@@ -747,6 +861,146 @@ impl Monitor<'_> {
                     )
                     .await
                 }
+            }
+            Later::Code(ev) => self.code(&ev).await,
+            Later::Mount {
+                path,
+                key,
+                source,
+                who,
+            } => self.mount(&path, key, &source, &who).await,
+            Later::Umount { path, key, who } => self.umount(&path, key, &who).await,
+        }
+    }
+
+    async fn verity_error(&mut self, error: crate::verity::Corruption) {
+        for m in self.health.lock().unwrap().verity.iter_mut() {
+            if m.mount == error.mount {
+                m.corrupted = true;
+            }
+        }
+        self.send(crate::verity::ERROR_TITLE, error.body()).await;
+    }
+
+    /// Code from a file that is neither in the database nor on dm-verity.
+    async fn code(&mut self, ev: &Event) {
+        let key = InodeKey {
+            dev: ev.dev,
+            ino: ev.ino,
+        };
+        let who = format!("{} (pid {}, uid {})", c_str(&ev.comm), ev.tgid, ev.uid);
+        let path = mapped_path(ev.tgid, key).unwrap_or_else(|| c_str(&ev.name));
+        let place = if path.trim_start_matches('/').starts_with("memfd:") {
+            "a memfd: it exists only in memory".to_string()
+        } else {
+            file_system(key.dev).map_or("file system unknown".into(), |fs| format!("on {fs}"))
+        };
+        let (title, what) = match ev.kind {
+            EV_CODE_EXEC => ("Unknown program run", format!("{path} was run by {who}")),
+            _ => (
+                "Unknown code loaded",
+                format!("{path} was mapped as code by {who}"),
+            ),
+        };
+        let body = format!("{what}\nIt's neither in the hash database nor on dm-verity ({place}).");
+        if !self.code_message_allowed() {
+            info!("{title}: {body}");
+            self.code_suppressed += 1;
+            return;
+        }
+        self.send(title, body).await;
+    }
+
+    /// Whether another unknown-code message may go out now (and counts it).
+    fn code_message_allowed(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .code_sent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > CODE_WINDOW)
+        {
+            self.code_sent.pop_front();
+        }
+        if self.code_sent.len() >= CODE_MESSAGES {
+            return false;
+        }
+        self.code_sent.push_back(now);
+        true
+    }
+
+    /// Sum up the unknown code that was only logged, once messages may go out
+    /// again.
+    async fn code_summary(&mut self) {
+        if self.code_suppressed == 0 || !self.code_message_allowed() {
+            return;
+        }
+        let n = std::mem::take(&mut self.code_suppressed);
+        self.send(
+            "Unknown code",
+            format!(
+                "{n} more programs or libraries from outside the hash database and dm-verity \
+                 ran; they are in snitch's log (journalctl -u snitch)."
+            ),
+        )
+        .await;
+    }
+
+    /// Something was mounted over the watched `path`.
+    async fn mount(&mut self, path: &Path, key: InodeKey, source: &str, who: &str) {
+        let covered = std::fs::metadata(path).is_ok_and(|md| inode_key(&md) != key);
+        let source = match source {
+            "" => "something".to_string(),
+            s => format!("something (source \"{s}\")"),
+        };
+        let body = if covered {
+            let what = crate::verity::mount_table()
+                .ok()
+                .and_then(|mounts| mounts.into_iter().rev().find(|m| m.mount_point == path))
+                .map_or(source, |m| format!("{} from {}", m.fs_type, m.source));
+            format!(
+                "{}: {what} is mounted over it now. It hides what snitch watches there.\n{who}",
+                path.display()
+            )
+        } else {
+            format!(
+                "{}: {source} was mounted over it, and isn't any more (or the mount failed).\n{who}",
+                path.display()
+            )
+        };
+        self.send("Mount over watched files", body).await;
+    }
+
+    /// A file system whose root is watched (`key`, at `path`) was unmounted:
+    /// there, or a bind mount of it elsewhere.
+    async fn umount(&mut self, path: &Path, key: InodeKey, who: &str) {
+        let now = std::fs::metadata(path).ok();
+        if now.as_ref().map(inode_key) == Some(key) {
+            debug!(
+                "{}: still mounted (unmounted elsewhere, or unmounting failed)",
+                path.display()
+            );
+            return;
+        }
+        self.send(
+            "File system unmounted",
+            format!(
+                "{}: the file system snitch watched there was unmounted. snitch doesn't see \
+                 its files there any more.\n{who}",
+                path.display()
+            ),
+        )
+        .await;
+        // So that a mount over what is there now is reported.
+        if let Some(md) = now.filter(|md| md.is_dir()) {
+            let new = inode_key(&md);
+            if !self.by_key.contains_key(&new) && self.map.insert(new, WATCH_MOUNT, 0).is_ok() {
+                self.by_key.insert(
+                    new,
+                    Watch {
+                        path: path.to_owned(),
+                        kind: WATCH_MOUNT,
+                    },
+                );
             }
         }
     }

@@ -222,6 +222,19 @@ fn verity(r: &mut Report, config: &Config) {
             None,
         );
     }
+    let what = "programs and libraries from files outside the hash database and dm-verity";
+    let text = match (
+        config.report_unknown_code,
+        config.report_unknown_code(&verity),
+    ) {
+        (Some(true), _) => format!("{what} are reported (report_unknown_code, with BPF)"),
+        (None, true) => format!("{what} are reported (with BPF): /usr is on dm-verity"),
+        (Some(false), _) => format!("{what} aren't reported (report_unknown_code: false)"),
+        (None, false) => {
+            format!("{what} aren't reported; report_unknown_code: true turns that on")
+        }
+    };
+    r.item(Level::Info, text, None);
 }
 
 fn database(r: &mut Report, config: &Config) {

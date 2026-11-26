@@ -167,7 +167,10 @@ snitch --watch-ebpf
 This reports, with the process that did it: writes to files from the
 database (re-hashed when the writer closes the file, reported on mismatch),
 removal, renames and replacement, new hard links, permission and owner
-changes, and new entries in the configured directories. It needs root, a
+changes, and new entries in the configured directories. Also mounts over
+the configured directories, anything below them, or the directories above
+them (they hide the files there, or put others in their place), and
+unmounting a file system snitch watches. It needs root, a
 kernel with `CONFIG_BPF_LSM` and BTF, `bpf` in the active LSMs
 (`cat /sys/kernel/security/lsm`), and a build with the `ebpf` feature:
 ```
@@ -196,6 +199,16 @@ To build the database for an image, hash its root file system as if it were
 ```
 snitch --init --root /path/to/rootfs --config /path/to/rootfs/etc/snitch/config.yaml
 ```
+
+With `report_unknown_code: true` in the configuration, `--watch-ebpf` also
+reports programs that run, and libraries or other files that are mapped as
+code, from files that are neither in the hash database nor on dm-verity:
+a binary dropped in `/tmp`, a script in `/var/tmp`, `LD_PRELOAD` of a copied
+library, code executed from a memfd. Each file is reported once; at most
+10 messages in 10 minutes, the rest go to the log. It's on by default when
+`/usr` is on dm-verity, where anything else is unusual. On a regular
+distribution, expect reports from software outside the watched directories
+(containers, snaps, `/opt`, cloud-init's scripts in `/var/lib/cloud`).
 
 `--watch-ebpf` tests itself every minute. It writes a canary file
 (`/run/snitch/canary`) and expects the BPF programs to report it. With the
@@ -264,7 +277,10 @@ changed mode. A signed boot chain (e.g. a signed UKI) closes that.
 Updating snitch: install the new binaries (and the initramfs, e.g.
 `update-initramfs -u`), then reboot. The exec lock trusts the binary it
 found at boot, so until the reboot `snitch.service` can't start the new one.
-If it isn't restarted, the running snitch keeps watching.
+If it isn't restarted, the running snitch keeps watching. The same holds
+for systemd's `systemd-executor` after a systemd update. Library updates are
+fine: a library that a package update renames over one from the hash
+database is watched (and may be loaded) at once.
 
 dm-verity
 ---------
@@ -285,6 +301,12 @@ configure. dm-verity is never required.
 - `snitch --check` lists them, and fails if dm-verity found corrupted blocks.
   A device set up with `ignore_corruption` (logs bad blocks but returns
   them) doesn't count as verified.
+- While snitch watches, it reports the errors dm-verity logs for them
+  ("dm-verity error", from `/dev/kmsg`), and at its start the ones from
+  before.
+- What dm-verity doesn't cover, `--watch-ebpf` reports: mounts over its
+  directories, and (on by default when `/usr` is on dm-verity) code from
+  files that are neither on dm-verity nor in the hash database.
 
 snitch reads the device-mapper tables (as `dmsetup table` does), which
 needs root.

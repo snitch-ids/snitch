@@ -23,6 +23,11 @@ pub struct Config {
     /// host (needs a token); 0 turns them off.
     #[serde(default = "Config::default_heartbeat_interval")]
     pub heartbeat_interval: u64,
+    /// Report programs and libraries that run from files outside the hash
+    /// database and dm-verity (BPF modes). Unset: on when /usr is on
+    /// dm-verity, where everything else is unusual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_unknown_code: Option<bool>,
     /// Where the configuration came from (reported in heartbeats).
     #[serde(skip)]
     pub origin: Option<ConfigOrigin>,
@@ -56,6 +61,13 @@ impl Config {
 }
 
 impl Config {
+    /// Whether to report code from outside the hash database and dm-verity
+    /// (see `report_unknown_code`).
+    pub fn report_unknown_code(&self, verity: &crate::verity::Verity) -> bool {
+        self.report_unknown_code
+            .unwrap_or_else(|| verity.verified_path(Path::new("/usr")))
+    }
+
     pub fn database_path(&self) -> PathBuf {
         let database_path = Path::new(&self.snitch_root).join(Path::new("db"));
         assert!(database_path.is_absolute());
@@ -145,6 +157,10 @@ token: ''
 
 # Seconds between heartbeats (with a token); 0 turns them off.
 heartbeat_interval: {interval}
+
+# Report programs and libraries that run from files outside the hash
+# database and dm-verity (with BPF). Default: on when /usr is on dm-verity.
+#report_unknown_code: true
 
 # Notifications that snitch sends itself, besides the backend, e.g.:
 #sender:

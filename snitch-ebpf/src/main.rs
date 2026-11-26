@@ -5,6 +5,9 @@
 //! (kernel dev_t, inode number) in `WATCHED`, filled by `snitch
 //! --watch-ebpf` from the hash database. Events go to `EVENTS`.
 //!
+//! Mounts over watched paths and code from files outside the hash database
+//! and dm-verity are reported too (monitor mode, see "Mounts and code").
+//!
 //! Self-protection (refuses, see "Self-protection" below): attached by
 //! `snitch-ebpf-load` from the initramfs, keeps root from detaching the
 //! programs, removing their pins, or blinding the daemon. The exec lock keeps
@@ -24,17 +27,18 @@ use aya_ebpf::{
         generated::{bpf_get_current_task, bpf_sysctl_get_name},
     },
     macros::{cgroup_sysctl, lsm, map},
-    maps::{Array, HashMap, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     programs::{LsmContext, SysctlContext},
 };
 use snitch_ebpf_common::{
     Event, InodeKey, CTL_ARMED, CTL_DAEMON_TGID, CTL_LEN, CTL_LOCKED, EV_CHMOD, EV_CHOWN,
-    EV_CLOSE_WRITE, EV_CREATE, EV_INODE_FREED, EV_LINK, EV_OPEN_WRITE, EV_RENAME_FROM,
-    EV_RENAME_OVER, EV_TAMPER, EV_TRUNCATE, EV_UNLINK, NAME_LEN, STAT_DENIED, STAT_DROPPED,
-    STAT_EVENTS, STAT_LEN, STAT_READ_ERRORS, TAMPER_BPF_CMD, TAMPER_EXEC, TAMPER_EXEC_MMAP,
-    TAMPER_EXE_WRITE, TAMPER_KILL, TAMPER_MAP_FD, TAMPER_MOVE_MOUNT, TAMPER_PIN_RENAME,
-    TAMPER_PIN_UNLINK, TAMPER_PIVOT_ROOT, TAMPER_PTRACE, TAMPER_SYSCTL, TAMPER_UMOUNT, WATCH_DIR,
-    WATCH_FILE,
+    CTL_CODE_REPORT, EV_CLOSE_WRITE, EV_CODE_EXEC, EV_CODE_MMAP, EV_CREATE, EV_INODE_FREED,
+    EV_LINK, EV_MOUNT, EV_OPEN_WRITE, EV_RENAME_FROM, EV_RENAME_OVER, EV_TAMPER, EV_TRUNCATE,
+    EV_UMOUNT, EV_UNLINK, NAME_LEN, STAT_DENIED, STAT_DROPPED, STAT_EVENTS, STAT_LEN,
+    STAT_READ_ERRORS, TAMPER_BPF_CMD, TAMPER_EXEC, TAMPER_EXEC_MMAP, TAMPER_EXE_WRITE,
+    TAMPER_KILL, TAMPER_MAP_FD, TAMPER_MOVE_MOUNT, TAMPER_PIN_RENAME, TAMPER_PIN_UNLINK,
+    TAMPER_PIVOT_ROOT, TAMPER_PTRACE, TAMPER_SYSCTL, TAMPER_UMOUNT, WATCH_DIR, WATCH_FILE,
+    WATCH_MOUNT,
 };
 
 // Set by the loader from /sys/kernel/btf/vmlinux.
@@ -101,6 +105,10 @@ static OFF_MOUNT_MNT_NS: u32 = 0;
 static OFF_MOUNT_MNT_MOUNTPOINT: u32 = 0;
 #[no_mangle]
 static OFF_DENTRY_D_PARENT: u32 = 0;
+#[no_mangle]
+static OFF_VFSMOUNT_MNT_ROOT: u32 = 0;
+#[no_mangle]
+static OFF_VMA_VM_FILE: u32 = 0;
 
 // Set by snitch-ebpf-load (boot): what to protect.
 /// Kernel dev_t of the root file system
@@ -138,6 +146,11 @@ static TRUSTED_EXES: HashMap<InodeKey, u32> = HashMap::with_max_entries(8, 0);
 /// See `CTL_*`.
 #[map]
 static CONTROL: Array<u32> = Array::with_max_entries(CTL_LEN, 0);
+
+/// Files reported as code from outside the hash database and dm-verity:
+/// each is reported once (until evicted, or its inode is freed).
+#[map]
+static CODE_SEEN: LruHashMap<InodeKey, u32> = LruHashMap::with_max_entries(4096, 0);
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
@@ -460,6 +473,17 @@ unsafe fn try_path_rename(ctx: &LsmContext) -> R<i32> {
     }
     if let Some(key) = watched_dentry(new_dentry, WATCH_FILE)? {
         emit(EV_RENAME_OVER, key, old_dentry);
+        // The file taking its place (a package update) is watched from now
+        // on, as the daemon would do a moment later. The exec lock's mmap
+        // rule looks it up here: a library update followed by a quick restart
+        // of snitch.service (needrestart) must not lock snitch out until the
+        // next boot.
+        let inode: *const u8 = read(old_dentry, off(&OFF_DENTRY_D_INODE))?;
+        if let Some(new) = inode_key(inode)? {
+            if WATCHED.get(&new).is_none() {
+                let _ = WATCHED.insert(&new, &WATCH_FILE, 0);
+            }
+        }
     } else if from.is_none() {
         // A watched file moving in is already reported as renamed.
         if let Some(key) = watched_path(new_dir, WATCH_DIR)? {
@@ -558,6 +582,231 @@ unsafe fn try_inode_free(ctx: &LsmContext) -> R<()> {
         let _ = WATCHED.remove(&key);
         emit(EV_INODE_FREED, key, core::ptr::null());
     }
+    if CODE_SEEN.get(&key).is_some() && read::<u32>(inode, off(&OFF_INODE_I_NLINK))? == 0 {
+        let _ = CODE_SEEN.remove(&key);
+    }
+    Ok(())
+}
+
+// Mounts and code
+//
+// Monitor mode, like the file monitoring. What dm-verity and the hash
+// database can't see: a mount over watched files hides them (or replaces
+// them), and code from other files runs unchecked. Where self-protection
+// refuses the same operation (and reports it), nothing is reported here.
+
+const ANY_WATCH: u32 = WATCH_FILE | WATCH_DIR | WATCH_MOUNT;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+/// MS_UNBINDABLE, MS_PRIVATE, MS_SLAVE, MS_SHARED: propagation changes
+const MS_PROPAGATION: u64 = 0xf << 17;
+
+/// `sb_mount(dev_name, path, type, flags, data)`: a new mount, bind mount or
+/// move onto a watched path. Remounts and propagation changes put nothing new
+/// there.
+#[lsm(hook = "sb_mount")]
+pub fn mount_watch(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(5);
+    if prev != 0 {
+        return prev;
+    }
+    verdict(unsafe { try_mount_watch(&ctx) })
+}
+
+#[inline(always)]
+unsafe fn try_mount_watch(ctx: &LsmContext) -> R<()> {
+    let flags: u64 = ctx.arg(3);
+    if flags & MS_REMOUNT != 0 || (flags & MS_BIND == 0 && flags & MS_PROPAGATION != 0) {
+        return Ok(());
+    }
+    // Moves are refused by the self-protection once it's armed.
+    if flags & MS_MOVE != 0 && cfg(&ROOT_DEV) != 0 && ctl(CTL_ARMED) != 0 {
+        return Ok(());
+    }
+    if !in_init_mnt_ns()? {
+        return Ok(());
+    }
+    if let Some(key) = watched_path(ctx.arg(1), ANY_WATCH)? {
+        emit_str(EV_MOUNT, key, ctx.arg(0));
+    }
+    Ok(())
+}
+
+/// `move_mount(from_path, to_path)`: the new mount API attaches mounts
+/// (fsmount, open_tree) and moves them this way.
+#[lsm(hook = "move_mount")]
+pub fn move_mount_watch(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(2);
+    if prev != 0 {
+        return prev;
+    }
+    verdict(unsafe { try_move_mount_watch(&ctx) })
+}
+
+#[inline(always)]
+unsafe fn try_move_mount_watch(ctx: &LsmContext) -> R<()> {
+    if !in_init_mnt_ns()? {
+        return Ok(());
+    }
+    let Some(key) = watched_path(ctx.arg(1), ANY_WATCH)? else {
+        return Ok(());
+    };
+    if cfg(&ROOT_DEV) != 0 && ctl(CTL_ARMED) != 0 {
+        let from: *const u8 = ctx.arg(0);
+        let mnt: *const u8 = read(from, off(&OFF_PATH_MNT))?;
+        if protected_mount(mnt)?.is_some() {
+            return Ok(());
+        }
+    }
+    emit(EV_MOUNT, key, core::ptr::null());
+    Ok(())
+}
+
+/// `sb_umount(mnt, flags)`: a file system whose root is watched. The daemon
+/// tells an unmount at the watched place from one of a bind mount elsewhere.
+#[lsm(hook = "sb_umount")]
+pub fn umount_watch(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(2);
+    if prev != 0 {
+        return prev;
+    }
+    verdict(unsafe { try_umount_watch(&ctx) })
+}
+
+#[inline(always)]
+unsafe fn try_umount_watch(ctx: &LsmContext) -> R<()> {
+    if !in_init_mnt_ns()? {
+        return Ok(());
+    }
+    let mnt: *const u8 = ctx.arg(0);
+    let root: *const u8 = read(mnt, off(&OFF_VFSMOUNT_MNT_ROOT))?;
+    let Some(key) = watched_dentry(root, ANY_WATCH)? else {
+        return Ok(());
+    };
+    if cfg(&ROOT_DEV) != 0 && protected_mount(mnt)?.is_some() {
+        return Ok(());
+    }
+    emit(EV_UMOUNT, key, core::ptr::null());
+    Ok(())
+}
+
+/// Key of `inode` if it holds code from outside the hash database and
+/// dm-verity (not a `WATCH_FILE`, not a trusted program) that hasn't been
+/// reported yet.
+#[inline(always)]
+unsafe fn unknown_code(inode: *const u8) -> R<Option<InodeKey>> {
+    let Some(key) = inode_key(inode)? else {
+        return Ok(None);
+    };
+    if WATCHED.get(&key).is_some_and(|v| *v & WATCH_FILE != 0) {
+        return Ok(None);
+    }
+    if TRUSTED_EXES.get(&key).is_some() {
+        return Ok(None);
+    }
+    if CODE_SEEN.get(&key).is_some() {
+        return Ok(None);
+    }
+    Ok(Some(key))
+}
+
+#[inline(always)]
+unsafe fn report_code(kind: u32, key: InodeKey, name: *const u8) {
+    let _ = CODE_SEEN.insert(&key, &1, 0);
+    emit_str(kind, key, name);
+}
+
+/// `bprm_check_security(bprm)`: a program is executed (also a script's
+/// interpreter).
+#[lsm(hook = "bprm_check_security")]
+pub fn code_exec(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(1);
+    if prev != 0 {
+        return prev;
+    }
+    verdict(unsafe { try_code_exec(&ctx) })
+}
+
+#[inline(always)]
+unsafe fn try_code_exec(ctx: &LsmContext) -> R<()> {
+    if ctl(CTL_CODE_REPORT) == 0 {
+        return Ok(());
+    }
+    let bprm: *const u8 = ctx.arg(0);
+    let file: *const u8 = read(bprm, off(&OFF_BPRM_FILE))?;
+    let inode: *const u8 = read(file, off(&OFF_FILE_F_INODE))?;
+    let Some(key) = unknown_code(inode)? else {
+        return Ok(());
+    };
+    // Refused and reported by the exec lock.
+    if cfg(&EXEC_LOCK) != 0 && in_snitch_cgroup()? {
+        return Ok(());
+    }
+    report_code(EV_CODE_EXEC, key, read(bprm, off(&OFF_BPRM_FILENAME))?);
+    Ok(())
+}
+
+/// `mmap_file(file, reqprot, prot, flags)`: a file is mapped executable.
+#[lsm(hook = "mmap_file")]
+pub fn code_mmap(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(4);
+    if prev != 0 {
+        return prev;
+    }
+    verdict(unsafe { try_code_mmap(&ctx) })
+}
+
+#[inline(always)]
+unsafe fn try_code_mmap(ctx: &LsmContext) -> R<()> {
+    let prot: u64 = ctx.arg(2);
+    let file: *const u8 = ctx.arg(0);
+    if prot & PROT_EXEC == 0 || file.is_null() || ctl(CTL_CODE_REPORT) == 0 {
+        return Ok(());
+    }
+    code_mapped(file)
+}
+
+/// `file_mprotect(vma, reqprot, prot)`: a file mapping is made executable
+/// later.
+#[lsm(hook = "file_mprotect")]
+pub fn code_mprotect(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(3);
+    if prev != 0 {
+        return prev;
+    }
+    verdict(unsafe { try_code_mprotect(&ctx) })
+}
+
+#[inline(always)]
+unsafe fn try_code_mprotect(ctx: &LsmContext) -> R<()> {
+    let prot: u64 = ctx.arg(2);
+    if prot & PROT_EXEC == 0 || ctl(CTL_CODE_REPORT) == 0 {
+        return Ok(());
+    }
+    let vma: *const u8 = ctx.arg(0);
+    let file: *const u8 = read(vma, off(&OFF_VMA_VM_FILE))?;
+    if file.is_null() {
+        return Ok(());
+    }
+    code_mapped(file)
+}
+
+#[inline(always)]
+unsafe fn code_mapped(file: *const u8) -> R<()> {
+    let inode: *const u8 = read(file, off(&OFF_FILE_F_INODE))?;
+    let Some(key) = unknown_code(inode)? else {
+        return Ok(());
+    };
+    // Refused and reported by the exec lock.
+    if cfg(&EXEC_LOCK) != 0 && ctl(CTL_LOCKED) != 0 && in_snitch_cgroup()? {
+        return Ok(());
+    }
+    let dentry: *const u8 = read(file, off(&OFF_FILE_F_PATH_DENTRY))?;
+    report_code(
+        EV_CODE_MMAP,
+        key,
+        read(dentry, off(&OFF_DENTRY_D_NAME_NAME))?,
+    );
     Ok(())
 }
 
