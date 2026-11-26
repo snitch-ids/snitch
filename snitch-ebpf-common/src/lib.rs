@@ -6,7 +6,7 @@
 /// stores it in `CONTROL[CTL_ABI]`; `snitch --watch-ebpf` refuses pinned maps
 /// from another version (e.g. a rootfs update without the matching kernel
 /// image and its initramfs).
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Key of the `WATCHED` map. `dev` is the kernel-internal `dev_t`
 /// (`MAJOR << 20 | MINOR`), not the userspace `st_dev` encoding.
@@ -22,6 +22,11 @@ pub const WATCH_FILE: u32 = 1;
 /// `WATCHED` value: a directory below one of the configured directories.
 /// Changes to its entries (create, rename into, link into) are reported.
 pub const WATCH_DIR: u32 = 2;
+/// `WATCHED` value: only a mount over it is reported. For the directories
+/// above the configured ones (a mount there hides them too) and directories
+/// on dm-verity (their files can't change, nothing is created there).
+/// Mounts over `WATCH_FILE` and `WATCH_DIR` inodes are reported too.
+pub const WATCH_MOUNT: u32 = 4;
 
 // Event kinds. `dev`/`ino` of the event is the watched inode; `name` is the
 // other path component involved, where there is one.
@@ -56,6 +61,20 @@ pub const EV_INODE_FREED: u32 = 11;
 /// `ino`: detail (bpf command, map id, signal, flags); `name`: the pin's
 /// name for pin removal, the program for `TAMPER_EXEC`.
 pub const EV_TAMPER: u32 = 12;
+/// Something was mounted over a watched inode, in the initial mount
+/// namespace: it hides the files there, or puts others in their place.
+/// `name`: the source as passed to mount(2), empty for move_mount(2).
+pub const EV_MOUNT: u32 = 13;
+/// A file system whose root is watched was unmounted (or a bind mount of
+/// it), in the initial mount namespace.
+pub const EV_UMOUNT: u32 = 14;
+/// A program that is neither in the hash database nor on dm-verity was
+/// executed (reported once per file, with `CTL_CODE_REPORT`). `dev`/`ino`:
+/// the program; `name`: as passed to exec. `comm` is still the caller's.
+pub const EV_CODE_EXEC: u32 = 15;
+/// Such a file was mapped executable (mmap or mprotect): a shared library,
+/// or code loaded by hand. `name`: the file's name (last component).
+pub const EV_CODE_MMAP: u32 = 16;
 
 // What a refused tamper attempt tried to do (`Event::dev` of `EV_TAMPER`).
 
@@ -132,7 +151,10 @@ pub const CTL_DAEMON_TGID: u32 = 2;
 /// file system, i.e. after switch_root. Mount moves and pivot_root are
 /// refused from then on.
 pub const CTL_ARMED: u32 = 3;
-pub const CTL_LEN: u32 = 4;
+/// Non-zero: report code from files outside the hash database and
+/// dm-verity (`EV_CODE_EXEC`, `EV_CODE_MMAP`). Set by the daemon.
+pub const CTL_CODE_REPORT: u32 = 4;
+pub const CTL_LEN: u32 = 5;
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for InodeKey {}

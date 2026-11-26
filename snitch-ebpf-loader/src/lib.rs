@@ -50,6 +50,7 @@ const PROTECTED_MAP_NAMES: &[&str] = &[
     "PROTECTED",
     "PROTECTED_MAPS",
     "TRUSTED_EXES",
+    "CODE_SEEN",
 ];
 
 /// `WATCHED` size when loaded at boot, before the database is known: room
@@ -58,20 +59,28 @@ const PROTECTED_MAP_NAMES: &[&str] = &[
 /// hash bucket (16 bytes each, 4 MiB here).
 pub const DEFAULT_MAX_WATCHED: u32 = 262_144;
 
-/// File monitoring: LSM programs (program name = hook name), plus one of
-/// [`CLOSE_PROGRAMS`]; `lsm_programs` has the list for this kernel.
-const MONITOR_PROGRAMS: &[&str] = &[
-    "file_open",
-    "path_truncate",
-    "path_chmod",
-    "path_chown",
-    "path_unlink",
-    "path_rename",
-    "path_link",
-    "path_mknod",
-    "path_mkdir",
-    "path_symlink",
-    "inode_free_security",
+/// File monitoring: LSM programs (program, hook), plus one of
+/// [`CLOSE_PROGRAMS`]; `lsm_programs` has the list for this kernel. Also
+/// mounts over watched paths, and code from outside the hash database and
+/// dm-verity.
+const MONITOR_PROGRAMS: &[(&str, &str)] = &[
+    ("file_open", "file_open"),
+    ("path_truncate", "path_truncate"),
+    ("path_chmod", "path_chmod"),
+    ("path_chown", "path_chown"),
+    ("path_unlink", "path_unlink"),
+    ("path_rename", "path_rename"),
+    ("path_link", "path_link"),
+    ("path_mknod", "path_mknod"),
+    ("path_mkdir", "path_mkdir"),
+    ("path_symlink", "path_symlink"),
+    ("inode_free_security", "inode_free_security"),
+    ("mount_watch", "sb_mount"),
+    ("move_mount_watch", "move_mount"),
+    ("umount_watch", "sb_umount"),
+    ("code_exec", "bprm_check_security"),
+    ("code_mmap", "mmap_file"),
+    ("code_mprotect", "file_mprotect"),
 ];
 
 /// A writer is done with a file: `file_release` where the kernel has it
@@ -151,7 +160,7 @@ fn lsm_programs_for(btf: &btf::Btf, protect: bool) -> Vec<(&'static str, &'stati
         true => CLOSE_PROGRAMS[0],
         false => CLOSE_PROGRAMS[1],
     };
-    let monitor = MONITOR_PROGRAMS.iter().map(|name| (*name, *name));
+    let monitor = MONITOR_PROGRAMS.iter().copied();
     let protect =
         PROTECT_PROGRAMS
             .iter()
@@ -247,6 +256,8 @@ pub fn struct_offsets() -> Result<Vec<(&'static str, u32)>> {
             get("mount", "mnt_mountpoint", 8)?,
         ),
         ("OFF_DENTRY_D_PARENT", get("dentry", "d_parent", 8)?),
+        ("OFF_VFSMOUNT_MNT_ROOT", get("vfsmount", "mnt_root", 8)?),
+        ("OFF_VMA_VM_FILE", get("vm_area_struct", "vm_file", 8)?),
     ])
 }
 
@@ -258,10 +269,12 @@ pub fn load(opts: &LoadOptions) -> Result<Ebpf> {
     for (name, value) in &offsets {
         loader.override_global(name, value, true);
     }
+    // Without self-protection, the mount reports still need the initial
+    // mount namespace: init's.
     let p = opts.protect.unwrap_or(Protect {
         root_dev: 0,
         bpffs_dev: 0,
-        init_mnt_ns: 0,
+        init_mnt_ns: fs::metadata("/proc/1/ns/mnt").map_or(0, |m| m.ino() as u32),
         exec_lock: false,
     });
     loader.override_global("ROOT_DEV", &p.root_dev, true);
@@ -305,7 +318,11 @@ fn map_data<'a>(bpf: &'a Ebpf, name: &str) -> Result<&'a MapData> {
         .map(name)
         .wrap_err_with(|| format!("map {name} missing"))?
     {
-        Map::Array(m) | Map::HashMap(m) | Map::PerCpuArray(m) | Map::RingBuf(m) => Ok(m),
+        Map::Array(m)
+        | Map::HashMap(m)
+        | Map::LruHashMap(m)
+        | Map::PerCpuArray(m)
+        | Map::RingBuf(m) => Ok(m),
         _ => bail!("map {name} has an unexpected type"),
     }
 }
@@ -319,13 +336,50 @@ pub fn program_count() -> usize {
 /// the daemon's maps under `pin_dir`, and fill the protection maps.
 /// `cgroup_root`: a cgroup2 mount, for the cgroup/sysctl program.
 /// `trusted_exes`: the programs snitch.service may run (exec lock).
+///
+/// All or nothing: the protection maps are filled before any program is
+/// attached (an exec lock without the programs it trusts would keep snitch
+/// from starting until the next boot), and if attaching or pinning fails,
+/// the pins are removed again, which detaches the programs.
 pub fn pin_all(
     mut bpf: Ebpf,
     pin_dir: &Path,
     cgroup_root: &Path,
     trusted_exes: &[InodeKey],
 ) -> Result<()> {
+    let mut ids = Vec::new();
+    for name in PROTECTED_MAP_NAMES {
+        ids.push(map_data(&bpf, name)?.info()?.id());
+    }
+    let mut protected_maps: HashMap<_, u32, u32> =
+        HashMap::try_from(bpf.map_mut("PROTECTED_MAPS").unwrap())?;
+    for id in ids {
+        protected_maps.insert(id, 1, 0)?;
+    }
+
+    let mut control: Array<_, u32> = Array::try_from(bpf.map_mut("CONTROL").unwrap())?;
+    control.set(CTL_ABI, ABI_VERSION, 0)?;
+
+    let mut trusted: HashMap<_, InodeKey, u32> =
+        HashMap::try_from(bpf.map_mut("TRUSTED_EXES").unwrap())?;
+    for key in trusted_exes {
+        trusted.insert(key, 1, 0)?;
+    }
+
     fs::create_dir_all(pin_dir).wrap_err_with(|| format!("creating {}", pin_dir.display()))?;
+    let result = attach_and_pin(&mut bpf, pin_dir, cgroup_root);
+    if result.is_err() {
+        // Nothing protects the pins before the last step.
+        if let Ok(entries) = fs::read_dir(pin_dir) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    result
+}
+
+fn attach_and_pin(bpf: &mut Ebpf, pin_dir: &Path, cgroup_root: &Path) -> Result<()> {
     let pin = |name: String| -> PathBuf { pin_dir.join(name) };
 
     for name in DAEMON_MAPS {
@@ -361,25 +415,7 @@ pub fn pin_all(
     rawbpf::obj_pin(link.as_fd(), &pin("link_sysctl_guard".into()))
         .wrap_err("pinning link sysctl_guard")?;
 
-    let mut ids = Vec::new();
-    for name in PROTECTED_MAP_NAMES {
-        ids.push(map_data(&bpf, name)?.info()?.id());
-    }
-    let mut protected_maps: HashMap<_, u32, u32> =
-        HashMap::try_from(bpf.map_mut("PROTECTED_MAPS").unwrap())?;
-    for id in ids {
-        protected_maps.insert(id, 1, 0)?;
-    }
-
-    let mut control: Array<_, u32> = Array::try_from(bpf.map_mut("CONTROL").unwrap())?;
-    control.set(CTL_ABI, ABI_VERSION, 0)?;
-
-    let mut trusted: HashMap<_, InodeKey, u32> =
-        HashMap::try_from(bpf.map_mut("TRUSTED_EXES").unwrap())?;
-    for key in trusted_exes {
-        trusted.insert(key, 1, 0)?;
-    }
-
+    // Last: from here on, nobody can remove the pins.
     let mut protected: HashMap<_, InodeKey, u32> =
         HashMap::try_from(bpf.map_mut("PROTECTED").unwrap())?;
     protected.insert(inode_key(&fs::metadata(pin_dir)?), 1, 0)?;

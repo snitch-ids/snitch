@@ -5,7 +5,6 @@ use sled::Db;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
 use thiserror::Error;
 use walkdir::WalkDir;
 
@@ -236,14 +235,17 @@ fn notify_ready() {
 pub async fn watch_files(config: &Config, dispatcher: &SnitchDispatcher) {
     let directories = config.directories();
     let verity = detect_verity(&directories);
-    let _health =
+    let health =
         crate::heartbeat::start(config, crate::heartbeat::Mode::Files, verity.mounts.clone());
     // Create a channel to receive the events.
-    let (tx, rx) = channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
     // Create a watcher object, delivering raw events.
     // The notification back-end is selected based on the platform.
-    let mut watcher = notify::recommended_watcher(tx).unwrap();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })
+    .unwrap();
 
     // Add a path to be watched. All files and directories at that path and
     // below will be monitored for changes.
@@ -255,13 +257,33 @@ pub async fn watch_files(config: &Config, dispatcher: &SnitchDispatcher) {
     }
     notify_ready();
 
-    for res in rx {
-        match res {
-            Err(err) => {
-                error!("error while watching {:?}", err);
-            }
-            Ok(event) => {
-                process_event(event, dispatcher).await;
+    let send = |title: &str, body: String| {
+        info!("{title}: {body}");
+        dispatcher.dispatch(MessageBackend::new_now(title.to_string(), body))
+    };
+    for body in verity.corrupted_since_boot() {
+        let _ = send(crate::verity::ERROR_TITLE, body).await;
+    }
+    let mut verity_errors = verity.watch_errors();
+    loop {
+        tokio::select! {
+            res = rx.recv() => match res {
+                None => break,
+                Some(Err(err)) => error!("error while watching {:?}", err),
+                Some(Ok(event)) => process_event(event, dispatcher).await,
+            },
+            Some(error) = async {
+                match verity_errors.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                for m in health.lock().unwrap().verity.iter_mut() {
+                    if m.mount == error.mount {
+                        m.corrupted = true;
+                    }
+                }
+                let _ = send(crate::verity::ERROR_TITLE, error.body()).await;
             }
         }
     }
