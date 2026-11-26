@@ -294,7 +294,11 @@ configure. dm-verity is never required.
   change. In BPF mode they stay in the watch map, so the exec lock trusts
   snitch's own libraries on a verified `/usr`.
 - What is mounted below or over a verified path (a writable `/var`, an
-  overlay on `/etc`, a tmpfs) is hashed and watched as usual.
+  overlay on `/etc`, a tmpfs) is hashed and watched as usual. Mount an
+  overlay there with `xino=on`. Without it, files from its layers can have
+  the same inode number, and `--watch-ebpf`, which knows files by inode, can
+  miss changes there or report them for another file. snitch warns about
+  this at its start, and so does `--check`.
 - Heartbeats carry the root hash of each verified file system. The backend
   alerts "Image changed" when a new session reports other root hashes, or
   none: another image was booted.
