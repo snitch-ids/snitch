@@ -1,0 +1,15 @@
+[book]
+title = "snitch"
+description = "File integrity monitoring with BPF LSM programs, for Yocto images and Linux distributions"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+git-repository-url = "https://github.com/snitch-ids/snitch"
+edit-url-template = "https://github.com/snitch-ids/snitch/edit/ebpf-lsm/docs/{path}"
+
+[output.html.search]
+enable = true
