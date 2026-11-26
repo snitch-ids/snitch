@@ -9,6 +9,11 @@ Snitch is a file integrity and authentication monitoring system.
 
  * Snitch can also watch authentication logs and send a notification when user logs in or become root.
 
+**Documentation:** the book in [`docs/`](docs/src/SUMMARY.md): getting started
+with a Yocto image or a Linux distribution, how snitch works, and every
+setting. Build it with [mdBook](https://rust-lang.github.io/mdBook/):
+`mdbook serve docs`.
+
 Installation
 ------------
 
@@ -42,6 +47,7 @@ On Debian, Ubuntu, Fedora and other distributions with systemd, as root:
    install -m 755 target/release/snitch-ebpf-load /usr/sbin/
    mkdir -p /etc/snitch
    snitch --demo-config > /etc/snitch/config.yaml
+   chmod 600 /etc/snitch/config.yaml   # it will hold the backend token
    ```
 2. See what works on this machine and what's missing:
    ```
@@ -75,48 +81,44 @@ snitch --demo-config > /etc/snitch/config.yaml
 ```
 to create a template that should be fine on **Linux**, **OSX** and **Windows** to get started.
 
-This is on example configuration:
+This is an example configuration (all keys: `docs/src/reference/config.md`):
 
 ```
----
 directories:
-  - /System
-  - /Users
-  - /sbin
-  - /opt
+  - /etc
+  - /usr
+  - /root/.ssh
+snitch_root: /etc/snitch/
+url: https://api.snitch.cool
+token: MYPERSONALGENERATEDTOKEN
+heartbeat_interval: 60
 sender:
-  backend:
-    url: https://api.snitch.cool
-    token: MYPERSONALGENERATEDTOKEN
   telegram:
     bot_token: 3892394878927:DLKjsjs-EXAMPLE-exampleJDij4s
-    chat_id: 1234567890
+    chat_id: "1234567890"
   email:
     smtp_user: secure
     smtp_password: secure
-    smtp_server: imap.foo.bar
-    receiver_address: my-receiving-address@gmail.com
+    smtp_server: smtp.example.com
+    receiver_address: my-receiving-address@example.com
   slack:
-    webhook_url: sendmymessagestoslack.com
-    channel: #mysecuritymessages
-authentication_logs: ~
-snitch_root: /tmp/snitch/
+    webhook_url: https://hooks.slack.com/services/XXX/YYY
+    channel: "#mysecuritymessages"
 ```
 
-Each `sender` is optional. Set `token: ""` to not send messages to the
-[snitch.cool](http://snitch.cool) backend; they are still logged.
+Each `sender` is optional (`sender: {}` for none). Set `token: ""` to not
+send messages to the [snitch.cool](http://snitch.cool) backend; they are
+still logged.
 
 ## Connect to [snitch.cool](http://snitch.cool)
 
 Go to [snitch.cool](http://snitch.cool) and `register` with your email and a password.
 Confirm the email address. Go to `Token` and click `Create Token`.
 
-Copy the created token and paste it into the section in your snitch `config.yaml`:
+Copy the created token and paste it into your snitch `config.yaml`:
 ```yaml
-sender:
-  backend:
-    url: https://api.snitch.cool
-    token: <PASTE-TOKEN-HERE>
+url: https://api.snitch.cool
+token: <PASTE-TOKEN-HERE>
 ```
 
 Usage
@@ -192,7 +194,13 @@ reports the ones that changed or disappeared while it wasn't watching. Each
 start reports them again until you accept the change:
 ```
 snitch --accept /etc/issue
+snitch --accept /usr/lib/x86_64-linux-gnu    # every file below it, new ones too
 ```
+
+Messages about single files are batched per process: a package upgrade
+that changes hundreds of files sends one "Many files changed" summary
+instead of a message per file, and changes by other processes still go out
+on their own. Each change is logged when it happens.
 
 To build the database for an image, hash its root file system as if it were
 `/`. The database goes below it too:
