@@ -158,8 +158,17 @@ async fn upsert_hash_tree(
     Ok(())
 }
 
+/// Whether an inotify event is a change. notify also watches opening and
+/// closing files: every program start would report the libraries it loads.
+fn is_change(event: &Event) -> bool {
+    !matches!(event.kind, EventKind::Access(_))
+}
+
 async fn process_event(event: Event, dispatcher: &SnitchDispatcher) {
     debug!("processing event: {:?}", event);
+    if !is_change(&event) {
+        return;
+    }
     let _ = dispatcher
         .dispatch(event.into())
         .await
@@ -284,6 +293,31 @@ pub async fn watch_files(config: &Config, dispatcher: &SnitchDispatcher) {
                 }
                 let _ = send(crate::verity::ERROR_TITLE, error.body()).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind};
+
+    #[test]
+    fn opening_and_reading_isnt_a_change() {
+        for kind in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Write),
+        ] {
+            assert!(!is_change(&Event::new(EventKind::Access(kind))));
+        }
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            assert!(is_change(&Event::new(kind)));
         }
     }
 }
