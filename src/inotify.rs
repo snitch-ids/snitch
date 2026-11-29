@@ -94,7 +94,10 @@ struct Files {
     pending: HashSet<PathBuf>,
     /// Renames by tracker, until both names are there.
     renames: HashMap<usize, Rename>,
-    /// Permissions and owner of each path, as snitch last saw them.
+    /// Permissions and owner of the paths that existed when snitch started,
+    /// as it last saw them. Paths created later aren't in it: their creation
+    /// is reported, and programs often set the mode right after (`sed -i`,
+    /// package managers).
     #[cfg(unix)]
     attrs: HashMap<PathBuf, Attrs>,
     /// What to do later, and when.
@@ -167,7 +170,6 @@ impl Files {
             EventKind::Access(_) => {}
             EventKind::Create(_) => {
                 self.removed.remove(&path);
-                self.remember(&path);
                 out.push(("File created", path.display().to_string()));
             }
             EventKind::Remove(_) => {
@@ -306,7 +308,7 @@ impl Files {
         // Whether a file from the database was there.
         let replaced = self.baseline.contains_key(to) && !self.removed.contains(to);
         self.removed.remove(to);
-        self.remember(to);
+        self.refresh(to);
         out.push(match (&rename.from, replaced) {
             (Some(from), true) => (
                 "File replaced",
@@ -332,27 +334,31 @@ impl Files {
         self.check_hash(to, false, out);
     }
 
-    /// Report changed permissions or owner.
+    /// Report changed permissions or owner. Attribute events also come for
+    /// other changes (the times: touch), so compare.
     #[cfg(unix)]
     fn attributes(&mut self, path: &Path, out: &mut Vec<Report>) {
+        let Some(before) = self.attrs.get(path).copied() else {
+            return;
+        };
         let Ok(md) = std::fs::symlink_metadata(path) else {
             return;
         };
         let now = Attrs::of(&md);
-        // Without what it was before, there's nothing to compare: touch,
-        // for example, also changes attributes (the times).
-        if let Some(before) = self.attrs.insert(path.to_owned(), now) {
-            out.extend(attribute_changes(path, before, now));
-        }
+        self.attrs.insert(path.to_owned(), now);
+        out.extend(attribute_changes(path, before, now));
     }
 
     #[cfg(not(unix))]
     fn attributes(&mut self, _path: &Path, _out: &mut Vec<Report>) {}
 
-    fn remember(&mut self, _path: &Path) {
+    /// The permissions and owner of a path that was replaced (rename).
+    fn refresh(&mut self, _path: &Path) {
         #[cfg(unix)]
-        if let Ok(md) = std::fs::symlink_metadata(_path) {
-            self.attrs.insert(_path.to_owned(), Attrs::of(&md));
+        if let Some(attrs) = self.attrs.get_mut(_path) {
+            if let Ok(md) = std::fs::symlink_metadata(_path) {
+                *attrs = Attrs::of(&md);
+            }
         }
     }
 
@@ -811,6 +817,29 @@ mod tests {
             )]
         );
         assert!(files.handle(event(attrib, &f)).is_empty());
+
+        // A new file whose mode is set right after (sed -i's temporary
+        // file): its creation is reported, not the mode.
+        let new = dir.join("new");
+        std::fs::write(&new, "x").unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let out = files.handle(event(EventKind::Create(CreateKind::File), &new));
+        assert_eq!(titles(&out), ["File created"]);
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(files.handle(event(attrib, &new)).is_empty());
+
+        // Replaced (rename) by a file with other permissions: compared
+        // with the replacement from then on.
+        std::fs::rename(&new, &f).unwrap();
+        files.handle(rename(RenameMode::From, &new, 9));
+        files.handle(rename(RenameMode::To, &f, 9));
+        run_scheduled(&mut files);
+        assert!(files.handle(event(attrib, &f)).is_empty());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            titles(&files.handle(event(attrib, &f))),
+            ["Permissions changed"]
+        );
     }
 
     #[cfg(unix)]
