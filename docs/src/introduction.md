@@ -39,6 +39,7 @@ snitch's BPF mode is tested on:
 - Yocto 6.0 "wrynose" (Linux 6.18) on qemux86-64. qemuarm64 passes the
   boot-loading and self-protection tests.
 - Ubuntu 24.04 (Linux 6.8).
+- Yocto on qemuarm (armv7), with inotify.
 
 The BPF programs need a 64-bit kernel (x86-64 or aarch64) with BTF and
 the BPF LSM. On 32-bit ARM, snitch uses inotify.
