@@ -13,7 +13,7 @@ itself builds with stable Rust.
 # Debian/Ubuntu: apt install build-essential pkg-config libssl-dev
 rustup toolchain install nightly --component rust-src
 cargo install bpf-linker
-git clone -b ebpf-lsm https://github.com/snitch-ids/snitch
+git clone https://github.com/snitch-ids/snitch
 cd snitch
 cargo build --release --features ebpf
 cargo build --release -p snitch-ebpf-loader

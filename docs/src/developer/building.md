@@ -27,7 +27,7 @@ attach freplace or fentry programs to snitch's programs and replace them.
 
 ## In Yocto
 
-meta-snitch's `snitch_git.bb` fetches the `ebpf-lsm` branch at `SRCREV`.
+meta-snitch's `snitch_git.bb` fetches the `main` branch at `SRCREV`.
 It builds the BPF programs with `rust-native` (`cargo-bpf.bbclass`,
 `-Z build-std=core`, `bpf-linker-native`) and passes them in with
 `SNITCH_BPF_OBJ`. Nothing from the host's Rust is used.
