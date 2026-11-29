@@ -4,8 +4,8 @@
 
 | Repository | Branch | What |
 |---|---|---|
-| [snitch](https://github.com/snitch-ids/snitch) | `ebpf-lsm` | snitch, the BPF programs, the boot loader, distribution integration (`extra/`), this book (`docs/`) |
-| [snitch-backend](https://github.com/snitch-ids/snitch-backend) | `heartbeat` | the backend: messages, heartbeats, alerts |
+| [snitch](https://github.com/snitch-ids/snitch) | `main` | snitch, the BPF programs, the boot loader, distribution integration (`extra/`), this book (`docs/`) |
+| [snitch-backend](https://github.com/snitch-ids/snitch-backend) | `main` | the backend: messages, heartbeats, alerts |
 | meta-snitch | `main` | the Yocto layer. Its `AGENTS.md` keeps the current state, decisions and gotchas of the BPF work |
 
 ## The snitch workspace

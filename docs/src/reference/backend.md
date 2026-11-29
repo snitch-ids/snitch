@@ -36,6 +36,12 @@ the first email) without them.
 | `SNITCH_PASSWORD_SECRET` | Secret for hashing user passwords. Keep it stable: changing it invalidates every password. |
 | `SNITCH_SMTP_URL`, `SNITCH_SMTP_USER`, `SNITCH_SMTP_PASSWORD` | SMTP server for the emails the backend sends. |
 
+One more, which doesn't stop the backend:
+
+| Variable | What it is |
+|---|---|
+| `SNITCH_FRONTEND_KEY` | The key the web frontend's server sends to the user endpoints, at least 32 characters (`openssl rand -hex 32`). The frontend server has the same value in `BACKEND_API_KEY`. Without it, the backend logs an error and refuses every request to those endpoints; snitch's endpoints keep working. |
+
 Logging: `RUST_LOG` (default `info`).
 
 ## What snitch uses
@@ -82,7 +88,24 @@ if not. `snitch --check` uses it.
 
 For the web frontend: users (`/user`), tokens (`/tokens`), notification
 settings (`/notification_settings`), and reading messages (`/hostnames`,
-`/messages/{user_id}/{hostname}`).
+`/messages/{user_id}/{hostname}`). The frontend's server signs users in and
+passes their id. The endpoints that take a user id answer only requests
+with `Authorization: Bearer <SNITCH_FRONTEND_KEY>`.
+
+### A token without the frontend
+
+On your own backend, make a token with the key:
+
+```sh
+KEY=...                                   # SNITCH_FRONTEND_KEY
+URL=https://backend.example.com
+USER_ID=$(uuidgen)                        # keep it: the messages are stored under it
+curl -X POST -H "Authorization: Bearer $KEY" "$URL/tokens?user_id=$USER_ID"
+```
+
+It returns `{"token":"..."}`: snitch's `token`. The frontend also makes a
+user record (`POST /user`, which needs Redis Stack's RedisJSON); snitch
+doesn't need one.
 
 ## State in Redis
 

@@ -35,7 +35,7 @@ verifies and reports what dm-verity can't see.
 
 ## Status
 
-snitch's BPF mode is developed on the `ebpf-lsm` branch. It is tested on:
+snitch's BPF mode is tested on:
 - Yocto 6.0 "wrynose" (Linux 6.18) on qemux86-64. qemuarm64 passes the
   boot-loading and self-protection tests.
 - Ubuntu 24.04 (Linux 6.8).
