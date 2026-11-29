@@ -50,3 +50,37 @@ jobs:
       run: cargo run -- --init --config=.github/testconfig.yaml
     - name: Run app scan
       run: cargo run -- --scan --config=.github/testconfig.yaml
+
+  # deploy.yml builds the releases on Windows and macOS; check them on every
+  # change, not only at a tag.
+  build-other-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --verbose
+      - name: Run tests
+        run: cargo test --verbose
+
+  # snitch --watch-ebpf and snitch-ebpf-load. The BPF programs need nightly
+  # with rust-src and bpf-linker (see snitch-ebpf-loader/build.rs).
+  ebpf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly and bpf-linker
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          cargo install bpf-linker --locked
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --features ebpf
+      - name: Run tests
+        run: cargo test --workspace --features ebpf
+      - name: Build
+        run: cargo build --release --workspace --features ebpf
