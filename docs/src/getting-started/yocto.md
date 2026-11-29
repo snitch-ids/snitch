@@ -257,7 +257,9 @@ the BPF programs. `snitch --check` warns about it.
 On architectures outside `SNITCH_EBPF_ARCHES` (default `x86_64 aarch64`),
 snitch is built without BPF support, there is no initramfs, and
 `snitch --watch` uses inotify. inotify reports which file changed, but not
-which process changed it.
+which process changed it. It doesn't compare hashes, and there's no
+startup check: `snitch --scan` compares every file with the build-time
+database. There is no self-protection either.
 
 ### Your own configuration file
 
