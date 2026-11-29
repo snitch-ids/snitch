@@ -53,20 +53,24 @@ Packages from `snitch_git.bb`:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SNITCH_KERNEL_LOCKDOWN` | `1` | Force lockdown (integrity), turn on yama and module signing. `0`: none of these; root can then load a module that disarms snitch. |
-| `SNITCH_LSMS` | `lockdown yama bpf` (`bpf` with `SNITCH_KERNEL_LOCKDOWN = "0"`) | LSMs added to the kernel's `CONFIG_LSM`. The kernel's own entries stay (minus those that aren't built), so a BSP's SELinux or AppArmor stays on. |
+| `SNITCH_KERNEL_BPF` | `1` if `TARGET_ARCH` is in `SNITCH_EBPF_ARCHES`, else `0` | Add BPF, BTF and the BPF LSM for snitch's programs. Elsewhere snitch watches with inotify and doesn't need them. |
+| `SNITCH_KERNEL_LOCKDOWN` | `SNITCH_KERNEL_BPF` | Force lockdown (integrity), turn on yama and module signing. `0`: none of these; root can then load a module that disarms snitch. Without BPF there's nothing for it to protect, so it's off by default; `1` turns it on anyway. |
+| `SNITCH_LSMS` | `lockdown yama bpf`; `lockdown` and `yama` only with lockdown, `bpf` only with `SNITCH_KERNEL_BPF` | LSMs added to the kernel's `CONFIG_LSM`. The kernel's own entries stay (minus those that aren't built), so a BSP's SELinux or AppArmor stays on. Empty: `CONFIG_LSM` stays as it is. |
 | `SNITCH_VERITY` | `1` if `IMAGE_CLASSES` contains `dm-verity-img` | Also add device-mapper, dm-verity and overlayfs. Set by `snitch-verity.inc`. |
 
-What the class adds:
-- **Kernels with the yocto-kernel-cache** (`linux-yocto`): `features/bpf/bpf.scc`,
-  `KERNEL_DEBUG = "True"` (BTF), `snitch-lsm.cfg`; with lockdown
+What the class adds (on armv7 and other architectures outside
+`SNITCH_EBPF_ARCHES`, by default only dm-verity):
+- **Kernels with the yocto-kernel-cache** (`linux-yocto`): with BPF
+  `features/bpf/bpf.scc`, `KERNEL_DEBUG = "True"` (BTF), `snitch-lsm.cfg`;
+  with lockdown
   `features/module-signing/signing.scc` and `snitch-lockdown.cfg`; with
   dm-verity `features/device-mapper/dm-verity.scc` and
   `features/overlayfs/overlayfs.scc`.
-- **Other kernels:** complete fragments (`snitch-bpf.cfg`, `snitch-lsm.cfg`,
-  `snitch-signing.cfg`, `snitch-lockdown.cfg`, `snitch-verity.cfg`) and
-  `pahole-native`. Recipes without `kernel-yocto` get them merged with the
-  kernel's `merge_config.sh` after `do_configure`.
+- **Other kernels:** complete fragments: with BPF `snitch-bpf.cfg`,
+  `snitch-lsm.cfg` and `pahole-native`; with lockdown `snitch-signing.cfg`,
+  `snitch-lockdown.cfg` and `openssl-native`; with dm-verity
+  `snitch-verity.cfg`. Recipes without `kernel-yocto` get them merged with
+  the kernel's `merge_config.sh` after `do_configure`.
 
 To apply the class to one kernel only, don't use `snitch.inc`'s
 `KERNEL_CLASSES` line. Add `inherit snitch-kernel` in that kernel's
@@ -79,8 +83,8 @@ aren't met is dropped silently. This class fails the build instead.
 
 | Variable | What it does |
 |---|---|
-| `SNITCH_KERNEL_REQUIRED` | Options the final `.config` must have: `CONFIG_BPF_SYSCALL CONFIG_BPF_JIT CONFIG_BPF_EVENTS CONFIG_CGROUP_BPF CONFIG_DEBUG_INFO_BTF CONFIG_SECURITY CONFIG_SECURITY_PATH CONFIG_BPF_LSM CONFIG_KPROBES`, plus `CONFIG_SECURITY_LOCKDOWN_LSM CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY CONFIG_SECURITY_YAMA` with lockdown, plus `CONFIG_BLK_DEV_DM CONFIG_DM_VERITY CONFIG_OVERLAY_FS` with dm-verity. |
-| `SNITCH_LSMS` | `CONFIG_LSM` entries that must be there and built. Unknown entries only warn. |
+| `SNITCH_KERNEL_REQUIRED` | Options the final `.config` must have: `CONFIG_BPF_SYSCALL CONFIG_BPF_JIT CONFIG_BPF_EVENTS CONFIG_CGROUP_BPF CONFIG_DEBUG_INFO_BTF CONFIG_SECURITY CONFIG_SECURITY_PATH CONFIG_BPF_LSM CONFIG_KPROBES` with BPF, plus `CONFIG_SECURITY_LOCKDOWN_LSM CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY CONFIG_SECURITY_YAMA` with lockdown, plus `CONFIG_BLK_DEV_DM CONFIG_DM_VERITY CONFIG_OVERLAY_FS` with dm-verity. |
+| `SNITCH_LSMS` | `CONFIG_LSM` entries that must be there and built. Unknown entries only warn (and only when `SNITCH_LSMS` isn't empty). |
 | `SNITCH_LSM_OPTIONS` | Map from `CONFIG_LSM` entry to the option that builds it (`yama:CONFIG_SECURITY_YAMA`, ...). |
 
 ## Build-time hash database (`snitch-baseline.bbclass`)
