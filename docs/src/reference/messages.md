@@ -1,8 +1,8 @@
 # Message titles
 
 The first line of a message body names the file; later lines name the
-process (`by sh (pid 412, uid 0)`), or say "while snitch wasn't watching"
-for what the startup check found.
+process (`by sh (pid 412, uid 0)`, not in inotify mode), or say "while
+snitch wasn't watching" for what the startup check found.
 
 ## File changes (batched)
 
@@ -10,15 +10,14 @@ These are [batched per process](../concepts/messages.md#batching).
 
 | Title | Mode | Meaning |
 |---|---|---|
-| Hash mismatch | BPF, `--scan` | The file's content differs from the database. |
-| File created | BPF | A new file, directory, device node or symlink in a watched directory. |
-| File removed | BPF | A watched file was removed (or, at the start, is missing). |
-| File renamed | BPF | A watched file got another name. |
-| File replaced | BPF | Another file was renamed over a watched file. |
-| Hard link created | BPF | A new hard link to a watched file. |
-| Permissions changed | BPF | `chmod` on a watched file. |
-| Owner changed | BPF | `chown` on a watched file. |
-| created, modified, removed, other, unknown event | inotify | inotify events, with the paths. Opening and reading files isn't reported. |
+| Hash mismatch | BPF, inotify, `--scan` | The file's content differs from the database. |
+| File created | BPF, inotify | A new file, directory, device node or symlink in a watched directory. |
+| File removed | BPF, inotify | A watched file was removed (or, at the start, is missing). |
+| File renamed | BPF, inotify | A watched file got another name. |
+| File replaced | BPF, inotify | Another file was renamed over a watched file. |
+| Hard link created | BPF | A new hard link to a watched file (inotify: "File created"). |
+| Permissions changed | BPF, inotify | `chmod` on a watched file. |
+| Owner changed | BPF, inotify | `chown` on a watched file. |
 | File/directory removed | `--scan` | A file from the database doesn't exist. |
 | **Many files changed** | all | The summary for more than 5 changes by one process. |
 
@@ -32,6 +31,8 @@ These are [batched per process](../concepts/messages.md#batching).
 | Unknown program run | BPF, `report_unknown_code` | A program ran from a file outside the hash database and dm-verity. |
 | Unknown code loaded | BPF, `report_unknown_code` | Such a file was mapped as code (a library, `LD_PRELOAD`, a memfd). |
 | Unknown code | BPF | Summary of the unknown-code reports beyond 10 in 10 minutes. |
+| eBPF events lost | BPF | The ring buffer was full: changes may have gone unnoticed. Run `snitch --scan`. |
+| File events lost | inotify | The kernel's inotify queue overflowed: changes may have gone unnoticed. Run `snitch --scan`. |
 | Self-test failed | BPF | The BPF programs didn't report the canary, or a protected pin could be removed. |
 | Self-test passed again | BPF | After a failure. |
 | dm-verity error | all | dm-verity found a corrupted block on a verified file system. |

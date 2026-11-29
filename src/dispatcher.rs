@@ -57,7 +57,7 @@ pub struct ConfigBackend {
 /// Messages about single files. A software update changes hundreds of
 /// files at once; these messages are batched per process (see [`Batches`]).
 const FILE_CHANGES: &[&str] = &[
-    // --watch-ebpf, and its startup check
+    // --watch-ebpf and --watch-files, and their startup check
     "File created",
     "File removed",
     "File renamed",
@@ -66,13 +66,6 @@ const FILE_CHANGES: &[&str] = &[
     "Permissions changed",
     "Owner changed",
     "Hash mismatch",
-    // --watch-files (inotify)
-    "created",
-    "modified",
-    "removed",
-    "accessed",
-    "other",
-    "unknown event",
     // --scan
     "File/directory removed",
 ];

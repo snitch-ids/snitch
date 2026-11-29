@@ -443,6 +443,24 @@ mod linux {
             );
         }
 
+        if cfg!(feature = "ebpf") {
+            bpf(r, &mut k);
+        } else {
+            r.item(
+                Level::Info,
+                "this snitch was built without BPF support (cargo feature `ebpf`): it watches \
+                 with inotify",
+                None,
+            );
+        }
+
+        r.section("Protection");
+        protection(r, &mut k);
+        k
+    }
+
+    /// Kernel BTF, BPF LSM and its hooks.
+    fn bpf(r: &mut Report, k: &mut Kernel) {
         k.btf = Path::new(BTF).exists();
         if k.btf {
             r.item(Level::Ok, format!("kernel BTF ({BTF})"), None);
@@ -494,10 +512,6 @@ mod linux {
         }
 
         k.hooks = hooks(r, k.btf);
-
-        r.section("Protection");
-        protection(r, &mut k);
-        k
     }
 
     /// The LSM hooks snitch's programs attach to (older kernels lack some).
@@ -574,15 +588,6 @@ mod linux {
                 ),
                 Err(err) => r.item(Level::Info, format!("can't look into {pins}: {err}"), None),
             }
-        }
-        #[cfg(not(feature = "ebpf"))]
-        {
-            let _ = &k;
-            r.item(
-                Level::Info,
-                "this snitch was built without BPF support (cargo feature `ebpf`)",
-                None,
-            );
         }
 
         match std::fs::read_to_string(LOCKDOWN) {

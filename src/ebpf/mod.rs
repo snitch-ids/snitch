@@ -53,11 +53,11 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
+use crate::baseline::{check_baseline, read_baseline, Found};
 use crate::config::Config;
 use crate::dispatcher::{MessageBackend, SnitchDispatcher, NOT_WATCHING};
-use crate::hashing::{hash_file, hash_file_sync};
+use crate::hashing::hash_file;
 use crate::heartbeat::{self, Mode, SharedHealth};
-use crate::persist::open_database;
 
 /// Hash a file again this long after it was opened for writing, in case the
 /// writer keeps it open.
@@ -113,20 +113,6 @@ fn check_bpf_lsm_active() -> Result<()> {
     Ok(())
 }
 
-/// Path and hash of every file in the hash database.
-fn read_baseline(config: &Config) -> Result<StdHashMap<PathBuf, String>> {
-    let db = open_database(&config.database_path())?;
-    let mut files = StdHashMap::new();
-    for item in db.iter() {
-        let (path, hash) = item?;
-        files.insert(
-            PathBuf::from(std::str::from_utf8(&path)?),
-            std::str::from_utf8(&hash)?.to_owned(),
-        );
-    }
-    Ok(files)
-}
-
 struct Watch {
     path: PathBuf,
     kind: u32,
@@ -156,36 +142,6 @@ enum Later {
         key: InodeKey,
         who: String,
     },
-}
-
-/// Hash every file from the database in a blocking thread; send the ones
-/// that differ (hashed again and reported by the monitor) or are gone.
-fn check_baseline(baseline: Vec<(PathBuf, String)>, later: mpsc::UnboundedSender<Later>) {
-    tokio::task::spawn_blocking(move || {
-        let start = Instant::now();
-        let (mut changed, mut missing) = (0, 0);
-        let total = baseline.len();
-        for (path, expected) in baseline {
-            match hash_file_sync(&path) {
-                Ok(hash) if hash == expected => {}
-                Ok(_) => {
-                    changed += 1;
-                    let who = NOT_WATCHING.to_string();
-                    let _ = later.send(Later::Hash { path, who });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    missing += 1;
-                    let _ = later.send(Later::Missing(path));
-                }
-                Err(err) => debug!("startup check: {}: {err}", path.display()),
-            }
-        }
-        info!(
-            "startup check: {total} files hashed in {:.1} s, {changed} changed, {missing} missing",
-            start.elapsed().as_secs_f64()
-        );
-        let _ = later.send(Later::CheckDone);
-    });
 }
 
 /// Inode keys as the BPF programs see them: the device of the inode's
@@ -591,13 +547,23 @@ pub async fn watch_ebpf(config: &Config, dispatcher: &SnitchDispatcher) -> Resul
     };
     // What the check finds goes out in one batch, when it's done.
     dispatcher.hold(NOT_WATCHING);
+    let later = later_tx.clone();
     check_baseline(
         baseline
             .iter()
             .filter(|(p, _)| !verified.contains(*p))
             .map(|(p, h)| (p.clone(), h.clone()))
             .collect(),
-        later_tx.clone(),
+        move |found| {
+            let _ = later.send(match found {
+                Found::Changed(path) => Later::Hash {
+                    path,
+                    who: NOT_WATCHING.to_string(),
+                },
+                Found::Missing(path) => Later::Missing(path),
+                Found::Done => Later::CheckDone,
+            });
+        },
     );
     let mut monitor = Monitor {
         dispatcher,
