@@ -176,8 +176,9 @@ unmounting a file system snitch watches. It needs root, a
 kernel with `CONFIG_BPF_LSM` and BTF, `bpf` in the active LSMs
 (`cat /sys/kernel/security/lsm`), and a build with the `ebpf` feature:
 ```
-rustup toolchain install nightly --component rust-src
-cargo install bpf-linker
+rustup toolchain install nightly-2026-03-13 --component rust-src
+cargo install bpf-linker@0.10.2 --locked
+export SNITCH_BPF_TOOLCHAIN=nightly-2026-03-13
 cargo build --release --features ebpf
 cargo build --release -p snitch-ebpf-loader   # snitch-ebpf-load, for protection at boot
 ```

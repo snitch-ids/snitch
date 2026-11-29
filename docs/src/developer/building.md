@@ -3,20 +3,25 @@
 ## snitch on the host
 
 snitch builds with stable Rust (`rust-toolchain.toml`). The BPF programs
-need nightly with `rust-src` and `bpf-linker`:
+need nightly with `rust-src` and `bpf-linker`, and bpf-linker must handle
+the nightly's LLVM. This pair works (CI uses it): bpf-linker 0.10 uses the
+LLVM of the rustc that runs it. Newer bpf-linker releases need a system
+LLVM that matches the nightly.
 
 ```sh
-rustup toolchain install nightly --component rust-src
-cargo install bpf-linker
+rustup toolchain install nightly-2026-03-13 --component rust-src
+cargo install bpf-linker@0.10.2 --locked
+export SNITCH_BPF_TOOLCHAIN=nightly-2026-03-13
 
 cargo build --release --features ebpf          # snitch with BPF support
 cargo build --release -p snitch-ebpf-loader    # snitch-ebpf-load
 cargo build --release                          # snitch without BPF (inotify only)
 ```
 
-`snitch-ebpf-loader/build.rs` builds `snitch-ebpf` with `cargo +nightly` for
-`bpfel-unknown-none` and embeds the object. To use a prebuilt object
-instead, set `SNITCH_BPF_OBJ=<path>` (Yocto does this).
+`snitch-ebpf-loader/build.rs` builds `snitch-ebpf` with `cargo +nightly`
+(or `+$SNITCH_BPF_TOOLCHAIN`) for `bpfel-unknown-none` and embeds the
+object. To use a prebuilt object instead, set `SNITCH_BPF_OBJ=<path>`
+(Yocto does this).
 
 | Cargo feature | What it does |
 |---|---|

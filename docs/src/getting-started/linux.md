@@ -11,8 +11,9 @@ itself builds with stable Rust.
 
 ```sh
 # Debian/Ubuntu: apt install build-essential pkg-config libssl-dev
-rustup toolchain install nightly --component rust-src
-cargo install bpf-linker
+rustup toolchain install nightly-2026-03-13 --component rust-src
+cargo install bpf-linker@0.10.2 --locked
+export SNITCH_BPF_TOOLCHAIN=nightly-2026-03-13
 git clone https://github.com/snitch-ids/snitch
 cd snitch
 cargo build --release --features ebpf
