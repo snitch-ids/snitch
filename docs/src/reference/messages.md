@@ -18,7 +18,7 @@ These are [batched per process](../concepts/messages.md#batching).
 | Hard link created | BPF | A new hard link to a watched file. |
 | Permissions changed | BPF | `chmod` on a watched file. |
 | Owner changed | BPF | `chown` on a watched file. |
-| created, modified, removed, accessed, other, unknown event | inotify | inotify events, with the paths. |
+| created, modified, removed, other, unknown event | inotify | inotify events, with the paths. Opening and reading files isn't reported. |
 | File/directory removed | `--scan` | A file from the database doesn't exist. |
 | **Many files changed** | all | The summary for more than 5 changes by one process. |
 
