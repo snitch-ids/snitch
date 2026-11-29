@@ -72,12 +72,16 @@ jobs:
   ebpf:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # bpf-linker 0.10 links with the LLVM of the nightly that runs it (22
+      # here). Newer bpf-linker releases need a system LLVM that matches.
+      SNITCH_BPF_TOOLCHAIN: nightly-2026-03-13
     steps:
       - uses: actions/checkout@v4
       - name: Install nightly and bpf-linker
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
-          cargo install bpf-linker --locked
+          rustup toolchain install "$SNITCH_BPF_TOOLCHAIN" --profile minimal --component rust-src
+          cargo install bpf-linker@0.10.2 --locked
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features ebpf
       - name: Run tests

@@ -4,16 +4,22 @@
 //!   cargo-bpf class builds it with the target's Rust and LLVM).
 //! - otherwise: build `snitch-ebpf` here with
 //!   `cargo +nightly build -Z build-std=core --target bpfel-unknown-none`.
-//!   Needs the nightly toolchain with `rust-src`, and `bpf-linker` on PATH:
+//!   Needs the nightly toolchain with `rust-src`, and `bpf-linker` on PATH.
+//!   bpf-linker must handle the nightly's LLVM. A pair that works
+//!   (bpf-linker 0.10 uses the LLVM of the rustc that runs it):
 //!
-//!   rustup toolchain install nightly --component rust-src
-//!   cargo install bpf-linker
+//!   rustup toolchain install nightly-2026-03-13 --component rust-src
+//!   cargo install bpf-linker@0.10.2 --locked
+//!   export SNITCH_BPF_TOOLCHAIN=nightly-2026-03-13
+//!
+//! - `SNITCH_BPF_TOOLCHAIN`: the toolchain for that build (default `nightly`).
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SNITCH_BPF_OBJ");
+    println!("cargo:rerun-if-env-changed=SNITCH_BPF_TOOLCHAIN");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         panic!("snitch-ebpf-loader is Linux only");
     }
@@ -43,8 +49,10 @@ fn main() {
     }
     let target_dir = PathBuf::from(env::var("OUT_DIR").unwrap()).join("ebpf");
 
+    let toolchain = env::var("SNITCH_BPF_TOOLCHAIN").unwrap_or_else(|_| "nightly".to_string());
     let mut cmd = Command::new("cargo");
-    cmd.args(["+nightly", "build", "--release", "-Z", "build-std=core"])
+    cmd.arg(format!("+{toolchain}"))
+        .args(["build", "--release", "-Z", "build-std=core"])
         .args(["--target", "bpfel-unknown-none"])
         .arg("--manifest-path")
         .arg(&manifest)
@@ -68,11 +76,11 @@ fn main() {
     }
     let status = cmd
         .status()
-        .unwrap_or_else(|e| panic!("running cargo +nightly for snitch-ebpf: {e}"));
+        .unwrap_or_else(|e| panic!("running cargo +{toolchain} for snitch-ebpf: {e}"));
     if !status.success() {
         panic!(
-            "building snitch-ebpf failed ({status}). Needs nightly with rust-src and \
-             bpf-linker (see build.rs), or set SNITCH_BPF_OBJ to a prebuilt object."
+            "building snitch-ebpf with {toolchain} failed ({status}). Needs {toolchain} with \
+             rust-src and bpf-linker (see build.rs), or set SNITCH_BPF_OBJ to a prebuilt object."
         );
     }
     let obj = target_dir.join("bpfel-unknown-none/release/snitch-ebpf");

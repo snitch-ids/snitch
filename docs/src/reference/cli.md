@@ -55,6 +55,7 @@ snitch logs to stderr (the journal, under systemd) at level `info`, or
 |---|---|
 | `NOTIFY_SOCKET` | set by systemd for `Type=notify`; snitch sends `READY=1` when it watches |
 | `SNITCH_BPF_OBJ` | **build time only**: a prebuilt BPF object for `snitch-ebpf-loader/build.rs` instead of building `snitch-ebpf` with nightly (see [Building](../developer/building.md)) |
+| `SNITCH_BPF_TOOLCHAIN` | **build time only**: the toolchain `build.rs` builds `snitch-ebpf` with, e.g. `nightly-2026-03-13`. Default: `nightly` |
 
 ## snitch-ebpf-load
 
