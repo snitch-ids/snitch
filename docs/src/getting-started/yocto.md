@@ -18,8 +18,9 @@ because it compiles Rust, LLVM and the BPF linker.
   needs to generate BTF.
 - **systemd** as init manager.
 - **A 64-bit target (x86-64 or aarch64)** for the BPF programs. On other
-  architectures (32-bit ARM, for example), snitch watches with inotify and
-  doesn't have the self-protection. Everything else works the same.
+  architectures (32-bit ARM, for example), snitch watches with inotify:
+  without the process behind a change, and without self-protection.
+  Everything else works the same.
 
 Nothing has to be installed on the build host beyond what Yocto needs.
 
@@ -256,10 +257,12 @@ the BPF programs. `snitch --check` warns about it.
 
 On architectures outside `SNITCH_EBPF_ARCHES` (default `x86_64 aarch64`),
 snitch is built without BPF support, there is no initramfs, and
-`snitch --watch` uses inotify. inotify reports which file changed, but not
-which process changed it. It doesn't compare hashes, and there's no
-startup check: `snitch --scan` compares every file with the build-time
-database. There is no self-protection either.
+`snitch --watch` uses inotify. It compares hashes and runs the startup
+check like the BPF mode, but doesn't know which process changed a file,
+and has no self-protection (see
+[inotify mode](../concepts/watching.md#inotify-mode)). The kernel class
+leaves the kernel's BPF, BTF and lockdown alone there; see
+[meta-snitch variables](../reference/yocto.md).
 
 ### Your own configuration file
 

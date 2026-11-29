@@ -23,7 +23,7 @@ list wins: `--demo-config`, `--check`, `--init`, `--accept`, `--scan`,
 | `-s`, `--scan` | Compare every file in the database with its hash, once, and report the differences. |
 | `--watch` | Watch the files the best way this machine supports: like `--watch-ebpf` if the BPF programs were loaded at boot or the kernel has the BPF LSM active, otherwise like `--watch-files`. Falls back to inotify if the BPF programs fail. This is what `snitch.service` runs. |
 | `--watch-ebpf` | Watch with BPF LSM programs: writes, truncation, removal, renames, hard links, new entries, permission and owner changes, mounts, and (optionally) unknown code, each with the process that did it. Needs root, Linux with the BPF LSM active, and a build with the `ebpf` feature. Uses the programs loaded at boot if they're pinned. |
-| `-w`, `--watch-files` | Watch with inotify: created, modified and removed files, without the process. |
+| `-w`, `--watch-files` | Watch with inotify: the same file changes as `--watch-ebpf`, without the process and without self-protection (see [inotify mode](../concepts/watching.md#inotify-mode)). |
 | `--watch-authentications` | Watch `authentication_logs` for logins and users becoming root. |
 | `--send-test-message` | Send a test message to the backend and the configured senders. |
 

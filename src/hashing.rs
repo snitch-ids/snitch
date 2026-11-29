@@ -1,5 +1,4 @@
 use data_encoding::HEXUPPER;
-use notify::{Event, EventKind, RecursiveMode, Watcher};
 use ring::digest::{Context, SHA256};
 use sled::Db;
 use std::fs::File;
@@ -8,9 +7,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
 
-extern crate notify;
 use crate::config::Config;
-use crate::dispatcher::{MessageBackend, SnitchDispatcher};
+use crate::dispatcher::SnitchDispatcher;
 use crate::persist::{open_database, upsert_hashes, PersistError};
 use crate::style::get_progressbar;
 use crate::verity::Verity;
@@ -158,45 +156,6 @@ async fn upsert_hash_tree(
     Ok(())
 }
 
-/// Whether an inotify event is a change. notify also watches opening and
-/// closing files: every program start would report the libraries it loads.
-fn is_change(event: &Event) -> bool {
-    !matches!(event.kind, EventKind::Access(_))
-}
-
-async fn process_event(event: Event, dispatcher: &SnitchDispatcher) {
-    debug!("processing event: {:?}", event);
-    if !is_change(&event) {
-        return;
-    }
-    let _ = dispatcher
-        .dispatch(event.into())
-        .await
-        .inspect_err(|e| error!("failed to dispatch message: {:?}", e));
-}
-
-impl From<Event> for MessageBackend {
-    fn from(event: Event) -> Self {
-        let title = match event.kind {
-            EventKind::Any => "unknown event",
-            EventKind::Access(_) => "accessed",
-            EventKind::Create(_) => "created",
-            EventKind::Modify(_) => "modified",
-            EventKind::Remove(_) => "removed",
-            EventKind::Other => "other",
-        };
-        Self::new_now(
-            title.to_string(),
-            event
-                .paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<String>>()
-                .join("\n"),
-        )
-    }
-}
-
 /// Hash the file at `path` and store it as `key`.
 async fn process_path(db: &Db, dispatcher: &SnitchDispatcher, path: &Path, key: &Path) {
     debug!("processing path: {}", path.display());
@@ -217,107 +176,4 @@ async fn process_path(db: &Db, dispatcher: &SnitchDispatcher, path: &Path, key: 
                 .expect("failed to dispatch error");
         }
     };
-}
-
-/// Tell systemd that the service is up (`Type=notify`): one datagram to
-/// `$NOTIFY_SOCKET`.
-fn notify_ready() {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::linux::net::SocketAddrExt;
-        use std::os::unix::net::{SocketAddr, UnixDatagram};
-        let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
-            return;
-        };
-        let bytes = socket.as_encoded_bytes();
-        let addr = match bytes.strip_prefix(b"@") {
-            Some(name) => SocketAddr::from_abstract_name(name),
-            None => SocketAddr::from_pathname(Path::new(&socket)),
-        };
-        let sent = addr.and_then(|addr| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &addr));
-        if let Err(err) = sent {
-            warn!("telling systemd that snitch is ready: {err}");
-        }
-    }
-}
-
-pub async fn watch_files(config: &Config, dispatcher: &SnitchDispatcher) {
-    let directories = config.directories();
-    let verity = detect_verity(&directories);
-    let health =
-        crate::heartbeat::start(config, crate::heartbeat::Mode::Files, verity.mounts.clone());
-    // Create a channel to receive the events.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-
-    // Create a watcher object, delivering raw events.
-    // The notification back-end is selected based on the platform.
-    let mut watcher = notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
-    })
-    .unwrap();
-
-    // Add a path to be watched. All files and directories at that path and
-    // below will be monitored for changes.
-    // Recursive: a verified file system mounted below a watched directory
-    // (not the default directories) is watched too.
-    for directory in verity.roots(&directories) {
-        info!("adding watcher for {:?}", directory);
-        watcher.watch(&directory, RecursiveMode::Recursive).unwrap();
-    }
-    notify_ready();
-
-    let send = |title: &str, body: String| {
-        dispatcher.dispatch(MessageBackend::new_now(title.to_string(), body))
-    };
-    for body in verity.corrupted_since_boot() {
-        let _ = send(crate::verity::ERROR_TITLE, body).await;
-    }
-    let mut verity_errors = verity.watch_errors();
-    loop {
-        tokio::select! {
-            res = rx.recv() => match res {
-                None => break,
-                Some(Err(err)) => error!("error while watching {:?}", err),
-                Some(Ok(event)) => process_event(event, dispatcher).await,
-            },
-            Some(error) = async {
-                match verity_errors.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                for m in health.lock().unwrap().verity.iter_mut() {
-                    if m.mount == error.mount {
-                        m.corrupted = true;
-                    }
-                }
-                let _ = send(crate::verity::ERROR_TITLE, error.body()).await;
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind};
-
-    #[test]
-    fn opening_and_reading_isnt_a_change() {
-        for kind in [
-            AccessKind::Open(AccessMode::Any),
-            AccessKind::Read,
-            AccessKind::Close(AccessMode::Read),
-            AccessKind::Close(AccessMode::Write),
-        ] {
-            assert!(!is_change(&Event::new(EventKind::Access(kind))));
-        }
-        for kind in [
-            EventKind::Create(CreateKind::File),
-            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
-            EventKind::Remove(RemoveKind::File),
-        ] {
-            assert!(is_change(&Event::new(kind)));
-        }
-    }
 }

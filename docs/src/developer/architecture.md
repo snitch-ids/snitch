@@ -24,9 +24,11 @@
 | `bin.rs`, `cli.rs` | command line, picks the action |
 | `config/` | `config.yaml`, `--demo-config` |
 | `check.rs` | `--check` |
-| `hashing.rs` | `--init`, inotify mode (`--watch-files`), file hashing |
+| `hashing.rs` | `--init`, file hashing |
+| `baseline.rs` | the hash database for the watch modes, the startup check |
+| `inotify.rs` | inotify mode (`--watch-files`) |
 | `persist.rs` | the sled database, `--scan`, `--accept` |
-| `ebpf/mod.rs` | BPF mode: fills the watch map, reads events, startup check, messages |
+| `ebpf/mod.rs` | BPF mode: fills the watch map, reads events, messages |
 | `ebpf/selftest.rs` | the self-test |
 | `verity.rs` | dm-verity detection, corruption from `/dev/kmsg` |
 | `heartbeat.rs` | signed heartbeats |

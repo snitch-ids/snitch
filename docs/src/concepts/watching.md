@@ -31,7 +31,7 @@ until you accept it.
 |---|---|---|
 | **BPF, protected** | the BPF programs were loaded at boot (pins in `/sys/fs/bpf/snitch`) | every change with the process behind it; self-protection; tamper attempts |
 | **BPF, unprotected** | the kernel has the BPF LSM active, but nothing loaded the programs at boot | every change with the process behind it; snitch loads the programs itself |
-| **inotify** | no BPF LSM (or a snitch built without the `ebpf` feature) | created, modified and removed files, without the process |
+| **inotify** | no BPF LSM (or a snitch built without the `ebpf` feature) | the same file changes, without the process; no self-protection |
 
 `snitch --check` tells which mode snitch will use, and why. The mode is in
 every heartbeat; the backend alerts when it changes.
@@ -71,7 +71,7 @@ same inode number. snitch warns about such overlays at its start and in
 
 ## The startup check
 
-At every start (BPF modes), snitch hashes all files from the database in
+At every start (in every watch mode), snitch hashes all files from the database in
 the background and reports the ones that changed or disappeared "while
 snitch wasn't watching": while the device was off, snitch was stopped, or
 before the first boot. It reports them at every start until you accept
@@ -128,7 +128,23 @@ know about.
 
 ## inotify mode
 
-inotify watches each directory below the configured ones. It reports
-created, modified and removed files ("created", "modified", "removed"),
-without the process and without comparing hashes. There's no startup check
-in this mode. Use `snitch --scan` to compare all files with the database.
+inotify watches each directory below the configured ones. Like the BPF
+mode, it compares written files from the database with their hash and
+reports "Hash mismatch" once per distinct content. It reports created,
+removed, renamed and replaced files, and changed permissions and owners.
+The startup check is the same.
+
+What it lacks:
+- **The process.** inotify doesn't say who changed a file. All changes
+  form one batch (see [Messages](messages.md#batching)).
+- **Self-protection.** Root can stop snitch, and the backend notices only
+  through [heartbeats](heartbeats.md).
+- **Mounts and unknown code** aren't reported. A new hard link is
+  reported as "File created".
+- **New directories:** inotify watches a new directory only once its
+  creation is reported. A file created in it right away can go unnoticed.
+- If the kernel's inotify queue overflows, snitch reports "File events
+  lost": run `snitch --scan` then.
+
+Opening and reading files isn't reported. `touch` isn't either: only the
+times change.
