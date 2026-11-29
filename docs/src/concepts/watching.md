@@ -131,7 +131,8 @@ know about.
 inotify watches each directory below the configured ones. Like the BPF
 mode, it compares written files from the database with their hash and
 reports "Hash mismatch" once per distinct content. It reports created,
-removed, renamed and replaced files, and changed permissions and owners.
+removed, renamed and replaced files, and changed permissions and owners
+of the files that were there when snitch started.
 The startup check is the same.
 
 What it lacks:
